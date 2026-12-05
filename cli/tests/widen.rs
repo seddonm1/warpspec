@@ -86,6 +86,23 @@ fn a_cut_in_an_earlier_action_outranks_a_later_error() {
     }
 }
 
+#[test]
+fn a_literal_too_varied_to_list_unions_with_a_conditional_set() {
+    // `{hello} \cup (IF flag THEN {bye} ELSE {})`, hello a record with a sequence field: the
+    // conditional set's universe holds only bye, and the union used to stop every state
+    // that sent hello with an overflow no wider layout could fix
+    for backend in ["jit", "rustc"] {
+        let (out, v) = check(
+            "cli/tests/specs/UnionLiteralBesideBitset.tla",
+            &["--cpu-backend", backend],
+        );
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        // TLC: 8 states generated, 8 distinct, depth 3
+        assert_eq!(counts(&v), (8, 8, 3), "{backend}: {v}");
+        assert_eq!(v["auto_widen"], Value::Null, "{backend}: {v}");
+    }
+}
+
 /// The length of each value `var` takes along `v`'s trace
 fn lens_of(v: &Value, var: &str) -> Vec<Option<usize>> {
     trace_of(v, var)

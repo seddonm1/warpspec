@@ -1641,6 +1641,21 @@ fn possible(g: &Gen, v: &V) -> Option<Vec<CV>> {
     })
 }
 
+/// Whether the runtime record `x` can never equal the constant `y`: their field names differ,
+/// or a constant field of `x` differs from `y`'s. False for any other pair
+fn never_equal(x: &V, y: &CV) -> bool {
+    let (V::Rec(fs), CV::Rec(gs)) = (x, y) else {
+        return false;
+    };
+    fs.len() != gs.len()
+        || fs
+            .iter()
+            .any(|(k, f)| match gs.iter().find(|(n, _)| n == k) {
+                None => true,
+                Some((_, g)) => matches!(f, V::C(c) if c != g),
+            })
+}
+
 /// A set's members with the condition each is present under, for a listed constant, a set
 /// literal or a guarded runtime set; None for any other set
 fn guarded_members(v: &V) -> Option<Vec<(V, V)>> {
@@ -5528,6 +5543,33 @@ impl<'a> Gen<'a> {
         };
         if matches!(a, V::Sparse(..)) || matches!(b, V::Sparse(..)) {
             return self.sp_set_op(cx, op, a, b);
+        }
+        // a literal with a runtime member too varied to list (a record with a sequence field,
+        // say) beside a bitset of another kind of record: the bitset's universe has no place
+        // for that member, and join_univ cannot add one, so the union stays guarded, each of
+        // the bitset's elements under its bit, until the set it is stored in places them all
+        // (guarded_norm compares the members of a guarded set of mixed shapes pairwise, up
+        // to this many; a wider bitset keeps the check to_mask raises)
+        const MAX_GUARDED: usize = 64;
+        if op == "\\cup"
+            && let (V::Elems(xs), V::Set(u, ws)) | (V::Set(u, ws), V::Elems(xs)) = (&a, &b)
+            && xs.len() + u.len() <= MAX_GUARDED
+            && xs
+                .iter()
+                .any(|x| possible(self, x).is_none() && u.list.iter().all(|y| never_equal(x, y)))
+        {
+            let mut ms: Vec<(V, V)> = xs
+                .iter()
+                .map(|x| (x.clone(), V::C(CV::Bool(true))))
+                .collect();
+            for (i, x) in u.list.iter().enumerate() {
+                let (code, may) = &ws[i / 64];
+                if may >> (i % 64) & 1 == 0 {
+                    continue;
+                }
+                ms.push((V::C(x.clone()), self.bit(cx, code, (i % 64) as u32)));
+            }
+            return Ok(V::X(Box::new(SetX::Guarded(ms))));
         }
         // an enum over constant sets beside a runtime bitset becomes a bitset over its
         // elements before the bitset's universe is taken for both, as no universe fits an
