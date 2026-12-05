@@ -103,6 +103,22 @@ fn a_literal_too_varied_to_list_unions_with_a_conditional_set() {
     }
 }
 
+#[test]
+fn conditional_members_too_varied_to_list_union_with_a_built_set() {
+    // `{Note(b, n) : ...} \cup (IF on THEN {Whole(b) : b \in Nodes} ELSE {})`, Whole a record
+    // with a sequence field: the built set's universe holds only notes, and the union
+    // used to stop every state that sent a Whole
+    for backend in ["jit", "rustc"] {
+        let (out, v) = check(
+            "cli/tests/specs/UnionGuardedBesideBitset.tla",
+            &["--cpu-backend", backend],
+        );
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        // TLC: 65 states generated, 28 distinct, depth 7
+        assert_eq!(counts(&v), (28, 65, 7), "{backend}: {v}");
+    }
+}
+
 /// The length of each value `var` takes along `v`'s trace
 fn lens_of(v: &Value, var: &str) -> Vec<Option<usize>> {
     trace_of(v, var)

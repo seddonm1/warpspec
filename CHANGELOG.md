@@ -77,7 +77,7 @@
 - A `VIEW` that fails on an initial state on Metal or CUDA prints TLC's totals inside Init, without the line saying Init finished.
 - The Cranelift JIT counts a successor the `CONSTRAINT` prunes as generated where Next builds it, so a check stopped on a failed check of a pruned successor prints TLC's count.
 - Metal's `--compact` and `--spill` size their default candidate buffer from the state's width and the GPU's limits, as the plain search sizes its frontier, so a wide state no longer asks for a 64 GiB buffer.
-- A set literal whose member is a record with a sequence field checks when unioned with a conditional set, as in `{m} \cup (IF c THEN S ELSE {})`. It used to stop with an encoding overflow that no wider layout fixed.
+- A set literal whose member is a record with a sequence field checks when unioned with a conditional set, as in `{m} \cup (IF c THEN S ELSE {})`. It used to stop with an encoding overflow that no wider layout fixed, as did a conditional set of such records unioned with a set built over other records.
 
 ## [0.2.1] - 2026-12-03
 

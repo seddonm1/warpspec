@@ -5506,7 +5506,23 @@ impl<'a> Gen<'a> {
         self.sp_from_values(cx, picked).map(Some)
     }
 
+    /// The elements a bitset may hold, each under its bit, as members of a guarded set
+    fn bitset_guarded(&self, cx: &mut Cx, u: &Univ, ws: &[(String, u64)]) -> Vec<(V, V)> {
+        let mut ms = Vec::new();
+        for (i, x) in u.list.iter().enumerate() {
+            let (code, may) = &ws[i / 64];
+            if may >> (i % 64) & 1 == 0 {
+                continue;
+            }
+            ms.push((V::C(x.clone()), self.bit(cx, code, (i % 64) as u32)));
+        }
+        ms
+    }
+
     fn set_op(&self, cx: &mut Cx, op: &str, a: V, b: V) -> R<V> {
+        // guarded_norm compares the members of a guarded set of mixed shapes pairwise, up
+        // to this many; a wider bitset keeps the check to_mask raises
+        const MAX_GUARDED: usize = 64;
         if Self::any_h(&a, &b) {
             return self.h_set_op(cx, op, &a, &b);
         }
@@ -5515,6 +5531,20 @@ impl<'a> Gen<'a> {
             // members with no listing join a bitset in its universe, which files each value
             // they take to widen it, or stay guarded beside listed constants
             match (&a, &b) {
+                // a guarded member too varied to list, of a kind the bitset's universe
+                // cannot hold: the bitset's elements join the guarded set, each under its
+                // bit, as below for a literal
+                (V::Set(u, ws), V::X(sx)) | (V::X(sx), V::Set(u, ws))
+                    if let SetX::Guarded(xs) = &**sx
+                        && xs.len() + u.len() <= MAX_GUARDED
+                        && xs.iter().any(|(x, _)| {
+                            possible(self, x).is_none() && u.list.iter().all(|y| never_equal(x, y))
+                        }) =>
+                {
+                    let mut ms = xs.clone();
+                    ms.extend(self.bitset_guarded(cx, u, ws));
+                    return Ok(V::X(Box::new(SetX::Guarded(ms))));
+                }
                 (V::Set(u, _), _) | (_, V::Set(u, _)) => {
                     let u = u.clone();
                     return self.set_op_in(cx, op, a, b, u);
@@ -5550,7 +5580,6 @@ impl<'a> Gen<'a> {
         // the bitset's elements under its bit, until the set it is stored in places them all
         // (guarded_norm compares the members of a guarded set of mixed shapes pairwise, up
         // to this many; a wider bitset keeps the check to_mask raises)
-        const MAX_GUARDED: usize = 64;
         if op == "\\cup"
             && let (V::Elems(xs), V::Set(u, ws)) | (V::Set(u, ws), V::Elems(xs)) = (&a, &b)
             && xs.len() + u.len() <= MAX_GUARDED
@@ -5562,13 +5591,7 @@ impl<'a> Gen<'a> {
                 .iter()
                 .map(|x| (x.clone(), V::C(CV::Bool(true))))
                 .collect();
-            for (i, x) in u.list.iter().enumerate() {
-                let (code, may) = &ws[i / 64];
-                if may >> (i % 64) & 1 == 0 {
-                    continue;
-                }
-                ms.push((V::C(x.clone()), self.bit(cx, code, (i % 64) as u32)));
-            }
+            ms.extend(self.bitset_guarded(cx, u, ws));
             return Ok(V::X(Box::new(SetX::Guarded(ms))));
         }
         // an enum over constant sets beside a runtime bitset becomes a bitset over its
