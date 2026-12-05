@@ -47,6 +47,7 @@
 - A false `Assert` in an action exits 14, as in TLC, and `--coverage` lists each action where the spec defines it.
 - A malformed cfg gets TLC's own `-tool` message code, and `warpspec tlc -continue` exits 0 after invariant violations, as TLC does.
 - Liveness `PROPERTIES` are checked under a cfg's `VIEW`, as TLC checks them, `[A]_v` and `<<A>>_v` inside an action (MCRealTimeHourClock's `RTnow`) work, and specs with huge Init or constant sets (`CoffeeCan3000Beans`, `MCQuicksort`) or recursion over a state's data (`MCNano`) generate instead of running out of memory.
+- `SubSeq` and `Append` work on a sequence typed by a listed set of tuples that is not every sequence over its elements, such as the logs with no value twice. `SubSeq` was refused as an unsupported operator.
 
 ### Fixes
 

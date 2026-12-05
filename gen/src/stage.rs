@@ -10064,6 +10064,80 @@ impl<'a> Gen<'a> {
             }
             return Ok(V::E(w.clone(), self.t(cx, "u64", code)));
         }
+        // SubSeq of such a sequence between bounds of known range: the result for each tuple
+        // and pair of bounds, chosen by the three
+        if let ("SubSeq", [V::E(u, c), m, k]) = (n, a.as_slice())
+            && u.list.iter().all(|x| matches!(x, CV::Tup(_)))
+            && let (Some((mlo, mhi)), Some((klo, khi))) = (self.irange(m), self.irange(k))
+            && (mhi - mlo + 1)
+                .saturating_mul(khi - klo + 1)
+                .saturating_mul(u.len() as i64)
+                <= MAX_POSSIBLE as i64
+        {
+            let (u, c) = (u.clone(), c.clone());
+            let (mc, kc) = (iv(m)?, iv(k)?);
+            let mut outs = Vec::new();
+            for (i, x) in u.list.iter().enumerate() {
+                let CV::Tup(xs) = x else { unreachable!() };
+                let len = xs.len() as i64;
+                for lo in mlo..=mhi {
+                    for hi in klo..=khi {
+                        let at = format!("{c} == {i} && {mc} == {lo}i64 && {kc} == {hi}i64");
+                        // TLC's SubSeq is <<>> whenever m > k, and otherwise needs 1 <= m and
+                        // k <= Len(s), an error where it is reached
+                        if lo > hi {
+                            outs.push((at, CV::Tup(Vec::new())));
+                        } else if lo < 1 || hi > len {
+                            self.check(cx, format!("!({at})"), Kind::Error);
+                        } else {
+                            outs.push((at, CV::Tup(xs[(lo - 1) as usize..hi as usize].to_vec())));
+                        }
+                    }
+                }
+            }
+            let CV::Set(list) = CV::set(outs.iter().map(|(_, r)| r.clone()).collect()) else {
+                unreachable!()
+            };
+            let w = Rc::new(Univ::new(list));
+            let mut code = "0u64".to_string();
+            for (at, r) in outs.iter().rev() {
+                code = format!("if {at} {{ {}u64 }} else {{ {code} }}", w.idx[r]);
+            }
+            return Ok(V::E(w.clone(), self.t(cx, "u64", code)));
+        }
+        // Append to such a sequence of an element with a listing: the result for each tuple
+        // and value, chosen by the two
+        if let ("Append", [V::E(u, c), x]) = (n, a.as_slice())
+            && u.list.iter().all(|t| matches!(t, CV::Tup(_)))
+            && let Some(ps) = possible(self, x)
+            && ps.len().saturating_mul(u.len()) <= MAX_POSSIBLE
+        {
+            let (u, c) = (u.clone(), c.clone());
+            let mut outs = Vec::new();
+            for p in &ps {
+                let hit = self.eq(cx, x, &V::C(p.clone()))?;
+                let hit = match hit {
+                    V::C(CV::Bool(false)) => continue,
+                    V::C(CV::Bool(true)) => "true".to_string(),
+                    _ => bv(&hit)?,
+                };
+                for (i, t) in u.list.iter().enumerate() {
+                    let CV::Tup(xs) = t else { unreachable!() };
+                    let mut ys = xs.clone();
+                    ys.push(p.clone());
+                    outs.push((format!("{c} == {i} && {hit}"), CV::Tup(ys)));
+                }
+            }
+            let CV::Set(list) = CV::set(outs.iter().map(|(_, r)| r.clone()).collect()) else {
+                unreachable!()
+            };
+            let w = Rc::new(Univ::new(list));
+            let mut code = "0u64".to_string();
+            for (at, r) in outs.iter().rev() {
+                code = format!("if {at} {{ {}u64 }} else {{ {code} }}", w.idx[r]);
+            }
+            return Ok(V::E(w.clone(), self.t(cx, "u64", code)));
+        }
         if a.iter().any(Self::holds_h)
             && let Some(v) = self.h_seq_op(cx, n, &a)?
         {
