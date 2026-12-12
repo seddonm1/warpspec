@@ -150,7 +150,9 @@ pub(crate) struct Args {
     #[arg(long, value_name = "MB")]
     pub(crate) max_code_mb: Option<u64>,
     /// The most temporaries staging may make before it stops, as staging unrolls runtime set
-    /// operations per element. 0 sets no limit
+    /// operations per element. Above 4000000 this also sets the cumulative branch-copy
+    /// limit (normally 2500000) and proportionally raises the inline domain
+    /// limit for PROPERTY atoms (normally 256). 0 removes all three limits
     #[arg(long, value_name = "N", default_value_t = stage::DEFAULT_MAX_TEMPS)]
     pub(crate) max_temps: usize,
     /// TLC's -maxSetSize bound on constructed enumerated sets (default 1,000,000)
