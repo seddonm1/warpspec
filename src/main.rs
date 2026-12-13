@@ -298,7 +298,9 @@ struct GeneratorFlags {
     /// build time down; the default CPU backend's JIT compiles the model without rustc.
     #[arg(long, value_name = "MB")]
     max_code_mb: Option<u64>,
-    /// Maximum temporaries the generator stages before stopping (default 4000000; 0 for no limit)
+    /// Maximum temporaries the generator stages (default 4000000). Above the default this
+    /// also sets the branch-copy budget (normally 2500000) and proportionally raises the inline domain
+    /// limit for PROPERTY atoms (normally 256). 0 removes all three limits
     #[arg(long, value_name = "N")]
     max_temps: Option<u64>,
 }

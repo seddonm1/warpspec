@@ -1483,9 +1483,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         let limit = if step_fallback {
             self.branch_stmt_cap.get().saturating_mul(2)
         } else {
-            crate::stage::MAX_BRANCH_WORK
+            crate::stage::branch_work_limit(self.max_temps)
         };
-        let work = self.branch_work.get().saturating_add(br.stmts.len() + 1);
+        let work = self
+            .branch_work
+            .get()
+            .saturating_add(br.stmts.len().saturating_add(1));
         self.branch_work.set(work);
         if work > limit {
             if step_fallback {
@@ -1495,7 +1498,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 ));
             }
             return Err(format!(
-                "staged code passed {limit} cloned temporaries across action branches: runtime set operations unroll per element"
+                "staged code passed {limit} cloned temporaries across action branches: runtime set operations unroll per element (raise --max-temps above {} to allow more copies)",
+                limit.max(crate::stage::DEFAULT_MAX_TEMPS)
             ));
         }
         if self.over_temps() {

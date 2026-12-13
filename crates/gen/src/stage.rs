@@ -641,7 +641,7 @@ const MEMBER_REP_DEPTH: u32 = 32;
 /// The most elements ranging over a described runtime set may enumerate
 const MAX_RANGE: usize = 1 << 16;
 
-/// The most candidates a liveness atom (`Cx::live`) unrolls a runtime domain into
+/// By default, the most candidates a liveness atom (`Cx::live`) unrolls a runtime domain into
 const LIVE_UNROLL: usize = 256;
 
 /// The widest sequence `[j \in 1..n |-> e]` builds, which shifts and ors its elements in a
@@ -3723,6 +3723,16 @@ const MAX_CX_MEMO: usize = 1024;
 pub const MAX_BRANCH_STMTS: usize = 1_000_000;
 /// Cumulative statements cloned across branches during one action walk before stopping
 pub const MAX_BRANCH_WORK: usize = 2_500_000;
+
+/// An explicit increase of the staging budget also raises the copy limit. Leave
+/// the default and smaller budgets alone, including their member-loop retry.
+pub fn branch_work_limit(max_temps: usize) -> usize {
+    if max_temps > DEFAULT_MAX_TEMPS {
+        max_temps
+    } else {
+        MAX_BRANCH_WORK
+    }
+}
 
 /// Whether a sequence type's elements fit a word each, as reading one into a u64 needs
 fn elem_fits_word(t: &Ty) -> bool {
@@ -21251,9 +21261,16 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     pub fn domain_of(&self, cx: &mut Cx, s: &V) -> R<Vec<(CV, V)>> {
         let dom = self.domain_all(cx, s)?;
         // a liveness atom stages every branch inline, with no family slot to loop at run time
-        if cx.live && !matches!(s, V::C(_)) && dom.len() > LIVE_UNROLL {
+        // Raise the inline budget proportionally when the caller explicitly
+        // allows more staging. This changes neither family-slot layout nor
+        // the iteration order, and the overall temporary limit still applies.
+        let limit = match self.max_temps {
+            usize::MAX => usize::MAX,
+            n => LIVE_UNROLL.max(n / (DEFAULT_MAX_TEMPS / LIVE_UNROLL)),
+        };
+        if cx.live && !matches!(s, V::C(_)) && dom.len() > limit {
             return Err(format!(
-                "a liveness atom ranges over a runtime set of {} candidates, over the {LIVE_UNROLL} it unrolls",
+                "a liveness atom ranges over a runtime set of {} candidates, over the {limit} it unrolls (raise --max-temps to allow more; --skip-liveness checks safety only)",
                 dom.len()
             ));
         }

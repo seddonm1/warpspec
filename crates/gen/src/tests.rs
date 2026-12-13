@@ -66,6 +66,35 @@ fn generated_code_retries_past_16_mb_and_stops_past_64_mb() {
     assert_eq!(parsed(&[]).temps_limit(), crate::stage::DEFAULT_MAX_TEMPS);
     assert_eq!(parsed(&["--max-temps", "0"]).temps_limit(), usize::MAX);
     assert_eq!(parsed(&["--max-temps", "1000"]).temps_limit(), 1000);
+    let copies = |args: &[&str]| crate::stage::branch_work_limit(parsed(args).temps_limit());
+    assert_eq!(copies(&[]), 2_500_000);
+    assert_eq!(copies(&["--max-temps", "1000"]), 2_500_000);
+    assert_eq!(copies(&["--max-temps", "8000000"]), 8_000_000);
+    assert_eq!(copies(&["--max-temps", "0"]), usize::MAX);
+}
+
+/// Raising the staging budget must keep the last candidate, not truncate
+/// a step predicate to its default inline bound.
+#[test]
+fn a_larger_budget_unrolls_the_whole_step_domain() {
+    let body = r"EXTENDS Naturals
+VARIABLE s
+Init == s = {}
+Next == s' = {257}
+TypeOK == s \subseteq 1..257
+Step == [][\A i \in s' : i # 257]_s";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nPROPERTY Step\n";
+    let files = [("Main", body)];
+    let err = in_spec_dir("step-default", &files, cfg, &[], crate::run).unwrap_err();
+    assert!(err.to_string().contains("257 candidates"), "{err}");
+    in_spec_dir(
+        "step-large",
+        &files,
+        cfg,
+        &["--max-temps", "8000000"],
+        crate::run,
+    )
+    .unwrap();
 }
 
 /// --emit-lir takes only a .lir path, where the JIT looks for the IR beside the .json
