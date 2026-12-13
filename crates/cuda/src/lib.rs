@@ -71,9 +71,10 @@ impl Model {
             Program::Simulate => SIM_KERNELS,
         };
         format!(
-            "#define WS_W {}\n#define WS_ORDERED_SEED {}\n{PRELUDE}\n{}\n{kernels}",
+            "#define WS_W {}\n#define WS_ORDERED_SEED {}\n#define WS_VIEW_ACTIONS {}\n{PRELUDE}\n{}\n{kernels}",
             self.meta.words,
-            u8::from(self.meta.symmetry),
+            u8::from(self.meta.ordered_gpu_frontier()),
+            u8::from(self.meta.view_actions().is_some()),
             self.cu
         )
     }

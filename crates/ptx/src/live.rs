@@ -330,7 +330,7 @@ pub(crate) fn module(m: &Module, target: Target) -> R<Ptx> {
 }
 
 /// Checks that the atoms have the signatures the recording kernels call them with
-fn live_entry_points(m: &Module, live: &LiveMeta) -> R<()> {
+pub(crate) fn live_entry_points(m: &Module, live: &LiveMeta) -> R<()> {
     let state = Ty::Array(Box::new(Ty::Int(Int::U64)), m.meta.words);
     let words = |n: usize| Ty::Array(Box::new(Ty::Int(Int::U64)), n as u64);
     for (name, args) in [
@@ -671,6 +671,37 @@ impl Counts {
         flush(b, ctl, [self.gen_all, self.gen_in, self.added, self.err]);
         flush_inv(b, ctl, self.inv);
     }
+}
+
+/// The frontier search needs just a failure bit. It stores no edge and never adds
+/// a synthetic stutter. The ordered replay identifies the first false or raising atom.
+pub(crate) fn actions_fn(cx: &ModuleCx<'_>, data: &mut DataSet, live: &LiveMeta) -> R<Function> {
+    let w = cx.words as usize;
+    let (mut f, p, ret) = func("ws_actions", &vec![Class::B64; 2 * w], Some(Class::B64));
+    let b = &mut f.body;
+    let real = ne32(b, 1, 0);
+    let zero = b.imm(Class::B64, 0);
+    let out = Val::Agg(vec![Val::S(zero); live.step_words()]);
+    let (code, outs) = translate_out(
+        cx,
+        data,
+        b,
+        cx.func("live_step")?,
+        vec![state_val(&p[..w]), state_val(&p[w..]), Val::S(real), out],
+        None,
+    )?;
+    let bits = out_words(outs, live.step_words() as u64, "live_step")?;
+    let Val::S(code) = code else {
+        return Err("live_step returns no code".into());
+    };
+    let mut ok = eq32(b, code, 0);
+    for &(_, at) in &live.action {
+        let holds = bit(b, &bits, at);
+        ok = b.plogic(PLogic::And, ok, holds);
+    }
+    let err = b.selp(It::U64, 0, warpspec_abi::ERR_ACTION, ok);
+    ret_with(b, ret.expect("a return register"), err);
+    Ok(f)
 }
 
 fn state_val(s: &[Reg]) -> Val {

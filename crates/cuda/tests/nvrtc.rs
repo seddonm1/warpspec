@@ -231,6 +231,29 @@ fn compiles_a_generated_model_with_a_view() {
     Image::cubin(&cubin).unwrap();
 }
 
+/// The ordered kernel includes the step check before its visited-table probe.
+#[test]
+fn compiles_an_ordered_view_with_step_checks() {
+    let mut m =
+        warpspec_lir::lower(include_str!("../../../model/gen/live_counter_action.rs")).unwrap();
+    m.meta.view = true;
+    m.meta.dense_key_bits = 0;
+    let low = warpspec_lir::lower_module(m, "counter", warpspec_lir::Dialect::Cuda).unwrap();
+    assert!(low.meta.ordered_gpu_frontier());
+    let model = Model {
+        meta: low.meta,
+        cu: low.code,
+    };
+    let Some(nvrtc) = nvrtc() else { return };
+    let (_, virt) = targets(&nvrtc);
+    let ptx = nvrtc
+        .compile(&model.source(), "view_step.cu", &options(&virt))
+        .unwrap()
+        .ptx
+        .unwrap();
+    assert!(ptx.contains(".entry ws_expand_sym("));
+}
+
 #[test]
 fn reports_the_log_when_the_model_does_not_compile() {
     let Some(nvrtc) = nvrtc() else { return };

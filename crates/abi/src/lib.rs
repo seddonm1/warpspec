@@ -27,7 +27,7 @@ pub use fault::{
 pub use hash::{ABI_SCHEMA_HASH, ConstHasher, derive_contract_hash};
 pub use packed::{
     BUILT, BuildOutcome, COMPOSED_SITE, CONSTRAINED, COUNT_SHIFT, DISABLED, DecodedBuild,
-    DecodedInvCode, DecodedPrunedCode, ERR_DEADLOCK, ERR_EDGES_FULL, ERR_ENCODING,
+    DecodedInvCode, DecodedPrunedCode, ERR_ACTION, ERR_DEADLOCK, ERR_EDGES_FULL, ERR_ENCODING,
     ERR_FRONTIER_FULL, ERR_INIT, ERR_INVARIANT, ERR_SET_FULL, ERR_STATES_FULL, ERR_TABLE_FULL,
     FORK_SITE, GENERATED_SITE, INCOMPLETE_SITE, INV_CODE_MASK, INV_EVAL_ERROR, INV_OVERFLOW,
     InvFailure, InvFailureKind, KIND_FUN, KIND_REC, KIND_SEQ, KIND_SET, MULT_CAP_I64, MULT_MAX,
@@ -365,6 +365,7 @@ mod tests {
         assert_eq!(ERR_STATES_FULL, 64);
         assert_eq!(ERR_EDGES_FULL, 128);
         assert_eq!(ERR_INIT, 256);
+        assert_eq!(ERR_ACTION, 512);
 
         let names = ["TypeOK", "Safe"];
         assert_eq!(

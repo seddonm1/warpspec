@@ -349,7 +349,7 @@ impl BfsDevice for MetalBfs<'_> {
             st[6] = init.err as u32;
             st[7] = inv_key(init.inv);
         }
-        let sym = if meta.symmetry {
+        let sym = if meta.ordered_gpu_frontier() {
             let cap = frontier.max(MIN_SYM_CANDS).min(u64::from(u32::MAX));
             let cap_usize = usize::try_from(cap)?;
             Some(MetalSymBufs {

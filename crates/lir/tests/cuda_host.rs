@@ -208,6 +208,39 @@ fn msl_search(name: &str) -> Result<String, String> {
     )
 }
 
+/// Both dialects test the real edge, including a valid increment, a stutter
+/// and a wrap back to an old state that violates the action.
+#[test]
+fn view_steps_in_both_host_dialects() {
+    for d in [Dialect::Cuda, Dialect::Msl] {
+        let mut m = warpspec_lir::lower(&model("live_counter_action")).unwrap();
+        m.meta.view = true;
+        m.meta.dense_key_bits = 0;
+        let low = warpspec_lir::lower_module(m, "counter", d).unwrap();
+        let mut tu = match d {
+            Dialect::Cuda => format!(
+                "#define WS_HOST\n#define WS_W {words}\n#include \"{prelude}\"\n{code}\n",
+                words = low.meta.words,
+                prelude = root().join("crates/cuda/cu/prelude.cuh").display(),
+                code = low.code,
+            ),
+            Dialect::Msl => msl_head(&low.code, &low.meta),
+        };
+        tu.push_str(
+            "int main() {
+                State s = {}, t = {};
+                if (!ws_actions_ok(s, t)) return 1;
+                t[0] = 1;
+                if (!ws_actions_ok(s, t)) return 2;
+                s[0] = 3;
+                t[0] = 0;
+                return ws_actions_ok(s, t) ? 3 : 0;
+            }",
+        );
+        build_run("view_steps", &tu, &["-fsigned-char"]).unwrap();
+    }
+}
+
 fn line(distinct: u64, generated: u64, depth: u64, stop: &str, code: u64) -> String {
     format!(
         "{{\"distinct\":{distinct},\"generated\":{generated},\"depth\":{depth},\"stop\":\"{stop}\",\"code\":{code}}}"

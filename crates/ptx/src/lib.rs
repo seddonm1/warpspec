@@ -117,7 +117,8 @@ impl fmt::Display for Target {
 /// the counterexample kernels `ws_tr_eval`, `ws_tr_count` and `ws_tr_emit`, or the blocker that
 /// keeps the model off this backend. The module goes through [`warpspec_lir::opt::optimize`]
 /// first, as for Cranelift, since the driver's JIT does less of that folding than NVVM.
-/// Liveness is not checked here, so `m.live` is ignored. A model that checks the states
+/// Action-only VIEW models check real steps here, raising `ERR_ACTION` for ordered replay.
+/// Temporal checks still require [`emit_live`]. A model that checks the states
 /// CONSTRAINT or ACTION_CONSTRAINT prunes (`Meta::pruned_checks`) must come lowered with those
 /// checks ([`warpspec_lir::rust::lower_checking_pruned`], `Meta::pruned_lowered`), and the
 /// kernels fold their failures into the error bits as a kept state's; lowered without them it
@@ -131,8 +132,7 @@ pub fn emit(m: &Module, target: Target) -> Result<String, Blocker> {
 /// checks: for a caller that only assembles or counts what the kernels keep, and never
 /// reports a verdict on a model lowered without them
 pub fn emit_skipping_pruned_checks(m: &Module, target: Target) -> Result<String, Blocker> {
-    let ptx = kernels::module(&warpspec_lir::opt::optimize(m), target, m.meta.symmetry)
-        .map_err(|why| Blocker::construct(BACKEND, why))?;
+    let ptx = kernels::module(m, target).map_err(|why| Blocker::construct(BACKEND, why))?;
     Ok(ptx.print())
 }
 

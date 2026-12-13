@@ -27,6 +27,7 @@ constant uint ERR_FRONTIER_FULL = 2;
 constant uint ERR_ENCODING = 4;
 constant uint ERR_TABLE_FULL = 8;
 constant uint ERR_DEADLOCK = 16;
+constant uint ERR_ACTION = 512;
 
 // stats words: generated (lo, hi), generated in model (lo, hi), added (lo, hi), error bits,
 // max of (0xffffffff - failed invariant code)
@@ -516,6 +517,9 @@ struct SymExpandArgs {
 
 /// Sink for deterministic SYMMETRY span expansion against the read-only visited table
 struct SymSink {
+#if WS_VIEW_ACTIONS
+    thread const State* source;
+#endif
     device atomic_uint* table;
     device ulong* cand;
     device ulong* cand_fp;
@@ -549,6 +553,12 @@ struct SymSink {
 
     void emit(thread const State& s) {
         gen_in += 1;
+#if WS_VIEW_ACTIONS
+        // Every real edge, including a hit in the read-only visited table.
+        if (!ws_actions_ok(*source, s)) {
+            err |= ERR_ACTION;
+        }
+#endif
         ulong fp = fingerprint(s);
         if (ws_contains(table, k, fp)) {
             return;
@@ -602,6 +612,9 @@ kernel void ws_expand_sym(
     sink.inv = 0;
     if (ulong(tid) < a.n) {
         State s = ws_load(cur + (a.base_in + ulong(tid)) * WS_W);
+#if WS_VIEW_ACTIONS
+        sink.source = &s;
+#endif
         if (successors(s, sink) == 0 && a.deadlock != 0) {
             sink.err |= ERR_DEADLOCK;
         }

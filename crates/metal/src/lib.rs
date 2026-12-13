@@ -96,6 +96,9 @@ impl Model {
 
     fn program(&self, kernels: &str) -> String {
         let mut s = format!("#define WS_W {}\n", self.meta.words);
+        if self.meta.view_actions().is_some() {
+            s.push_str("#define WS_VIEW_ACTIONS 1\n");
+        }
         for (k, v) in &self.defines {
             s.push_str(&format!("#define {k} {v}\n"));
         }
@@ -138,6 +141,7 @@ mod tests {
             ("ERR_ENCODING", warpspec_abi::ERR_ENCODING),
             ("ERR_TABLE_FULL", warpspec_abi::ERR_TABLE_FULL),
             ("ERR_DEADLOCK", warpspec_abi::ERR_DEADLOCK),
+            ("ERR_ACTION", warpspec_abi::ERR_ACTION),
         ] {
             assert!(
                 KERNELS.contains(&format!("constant uint {name} = {v};")),

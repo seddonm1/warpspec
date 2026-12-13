@@ -18,7 +18,7 @@ pub enum NoPass<'a> {
     /// generated Rust atoms, can check them
     Cpu(&'a str),
     /// A GPU lowering, for the backend given, of a model whose cfg has the VIEW named: TLC
-    /// checks its PROPERTIES on the graph of views, testing a tableau's state atoms on each
+    /// checks temporal PROPERTIES on the graph of views, testing a tableau's state atoms on each
     /// successor as Next generates it, which only the CPU runners do (the model ABI's
     /// `live_tableau`)
     View(&'a str, &'a str),
@@ -35,8 +35,14 @@ pub enum NoPass<'a> {
 pub fn liveness(model: &Model, src: Option<&Source>, off: NoPass) -> Vec<Blocker> {
     let l = &model.live;
     let mut names: Vec<&str> = Vec::new();
-    let all = l.inits.iter().map(|(n, _)| n);
-    let all = all.chain(l.actions.iter().map(|(n, _)| n));
+    // The ordered VIEW frontier discharges step predicates by itself. The
+    // recording pass still owns initial predicates and tableaux.
+    let steps = l
+        .actions
+        .iter()
+        .map(|(n, _)| n)
+        .filter(|_| !matches!(off, NoPass::View(..)));
+    let all = l.inits.iter().map(|(n, _)| n).chain(steps);
     for n in all.chain(l.checks.iter().map(|(n, _)| n)) {
         if !names.contains(&n.as_str()) {
             names.push(n);
@@ -64,7 +70,7 @@ pub fn liveness(model: &Model, src: Option<&Source>, off: NoPass) -> Vec<Blocker
         ),
         NoPass::View(backend, view) => (
             format!(
-                "which the {backend} backend does not run under the cfg's VIEW {view}: only the CPU tests the tableau's atoms on each successor as TLC does"
+                "which the {backend} backend does not run under the cfg's VIEW {view}: the ordered frontier checks step predicates only, and only the CPU tests a tableau's atoms on each successor as TLC does"
             ),
             skip.to_string(),
         ),
@@ -137,10 +143,10 @@ pub fn interned(model: &Model, src: Option<&Source>) -> Vec<Blocker> {
     vars.chain(temps).collect()
 }
 
-/// The blockers for `target`'s lowering of a model whose cfg has a VIEW and PROPERTIES that
-/// survived simplification, one per PROPERTY: only the CPU runners check those on TLC's graph
-/// of views, so a GPU backend checks such a model's safety alone, under --skip-liveness; none
-/// otherwise
+/// The ordered VIEW frontier checks `[][A]_v` on each generated edge without
+/// building a graph. Keep other PROPERTY conjuncts off the GPU: its recording
+/// pass neither preserves the first representative nor checks tableau atoms
+/// on each incoming edge.
 pub(crate) fn view_properties(model: &Model, src: Option<&Source>, target: Target) -> Vec<Blocker> {
     match (&model.view, target) {
         (Some(v), Target::Gpu(d)) => liveness(model, src, NoPass::View(d.backend(), &v.name)),

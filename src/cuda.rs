@@ -104,6 +104,9 @@ pub enum Settles {
     /// fault, leaving some successors unchecked, so the GPU's verdict is incomplete and any
     /// spec failure the CPU meets in TLC's order settles the level
     CpuAfterOverflow,
+    /// An action predicate failed on a real transition. The GPU counts a whole
+    /// level, so only ordered replay can report a verdict and prefix counts.
+    Action { alone: bool },
 }
 
 /// The check's verdict once the CPU runner reran for the trace, and what to show of the rerun
@@ -117,11 +120,38 @@ pub struct Settled {
 }
 
 impl Found {
+    /// Hand a failed action level to the existing ordered trace runner, even
+    /// with --no-trace. A different representative must never turn it into a pass.
+    pub(crate) fn action(gpu: Gpu, err: u64) -> Self {
+        Self {
+            gpu,
+            verdict: Verdict::Stopped(Stop::new(
+                StopKind::Runner,
+                "a GPU step check failed and needs ordered replay",
+            )),
+            level: vec![],
+            replay: None,
+            view: true,
+            level_overflow: err & warpspec_abi::ERR_ENCODING != 0,
+            settles: Settles::Action {
+                alone: err == warpspec_abi::ERR_ACTION,
+            },
+        }
+    }
+
     /// The stop a check ends on when the CPU runner stopped with `stop` before it settled a
     /// level only it settles, or None when the GPU's verdict stands without the CPU
     pub fn unsettled(&self, stop: &Stop) -> Option<Stop> {
         match self.settles {
             Settles::Gpu => None,
+            Settles::Action { .. } => Some(Stop::new(
+                stop.kind,
+                format!(
+                    "a {} step check failed but ordered CPU replay stopped: {}",
+                    self.gpu.name(),
+                    stop.message
+                ),
+            )),
             Settles::Cpu => Some(Stop {
                 kind: stop.kind,
                 message: format!(
@@ -147,7 +177,8 @@ impl Found {
     /// notes that say where the verdict and its trace came from. Both searches are exact, so
     /// the CPU stops on the GPU's failure or, when the GPU's last level failed more than one
     /// way, on whichever of them TLC's order meets first; anything else is a disagreement.
-    /// Under a VIEW the two may keep different states for one view, as two runs of TLC with
+    /// VIEW action failures always require replay, including its prefix counts.
+    /// Other VIEW searches may keep different states for one view, as two runs of TLC with
     /// several workers may, so there the GPU's failure stands without the CPU's trace
     pub fn settle(self, cpu: &RunnerOutcome) -> Result<Settled, Stop> {
         let gpu = self.gpu.name();
@@ -173,7 +204,27 @@ impl Found {
             });
         }
         let same = |v: &Verdict| same_failure(v, &cpu.verdict);
-        let (verdict, found) = if self.settles == Settles::CpuAfterOverflow {
+        let (verdict, found) = if let Settles::Action { alone } = self.settles {
+            let reproduced = match &cpu.verdict {
+                Verdict::PropertyViolated { kind, .. } => kind == "action",
+                Verdict::Error(EvalError::ActionProperty { .. }) => true,
+                other => !alone && is_spec_failure(other),
+            };
+            if !reproduced {
+                return Err(Stop::new(
+                    StopKind::Runner,
+                    format!(
+                        "a {gpu} step check failed but ordered CPU replay under VIEW did not reproduce a matching failure"
+                    ),
+                ));
+            }
+            (
+                cpu.verdict.clone(),
+                format!(
+                    "the {gpu} search detected a failed step check and ordered CPU replay settled the first failure and counts"
+                ),
+            )
+        } else if self.settles == Settles::CpuAfterOverflow {
             if is_spec_failure(&cpu.verdict) {
                 (
                     cpu.verdict.clone().with_stats_of(&self.verdict),
@@ -877,6 +928,14 @@ fn search(
     }
     crate::progress::search_starts(report);
     let ran = match warpspec_cuda::search::run(kernels, &search_opts) {
+        Ok(s)
+            if s.stop
+                .is_some_and(|stop| stop.err & warpspec_abi::ERR_ACTION != 0) =>
+        {
+            report.timings.run_s = s.setup_s + s.seconds;
+            let found = Found::action(Gpu::Cuda, s.stop.expect("an action failure").err);
+            return Ok(Ok(Stage::Then(Backend::Cpu, Some(found))));
+        }
         Ok(s) => match live {
             Some(lk) => match cuda_live::run(&model.meta, lk, tc, &search_opts, s)? {
                 cuda_live::Live::Ran(r) => r,
@@ -1694,6 +1753,12 @@ mod tests {
         );
         for cpu in [passed, deadlock] {
             assert!(found().settle(&cpu).is_err(), "{:?}", cpu.verdict);
+            // A step failure alone requires a matching replay, even under VIEW.
+            assert!(
+                Found::action(Gpu::Cuda, warpspec_abi::ERR_ACTION)
+                    .settle(&cpu)
+                    .is_err()
+            );
             let gpu = Found {
                 view: true,
                 level_overflow: false,

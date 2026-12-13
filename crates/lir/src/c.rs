@@ -405,6 +405,32 @@ fn emit_text(m: &Module, d: Cxx) -> R<String> {
             "{f} {u32_} live_step({t}const State& s, {t}const State& t, bool real, {t}{ea}& out) {{ return m_live_step(s, t, real, out); }}"
         )
         .unwrap();
+        if m.meta.view && !m.meta.symmetry && !m.meta.pruned_checks {
+            let live = l.meta()?;
+            if live.actions_only() {
+                writeln!(
+                    out,
+                    "{f} bool ws_actions_ok({t}const State& s, {t}const State& t) {{"
+                )
+                .unwrap();
+                writeln!(out, "    {ea} bits = {{}};").unwrap();
+                writeln!(
+                    out,
+                    "    if (live_step(s, t, true, bits) != 0u) return false;"
+                )
+                .unwrap();
+                for (_, at) in live.action {
+                    let mask = d.lit(Int::U64, 1i128 << (at % 64))?;
+                    writeln!(
+                        out,
+                        "    if ((bits[{}] & {mask}) == 0) return false;",
+                        at / 64
+                    )
+                    .unwrap();
+                }
+                writeln!(out, "    return true;\n}}").unwrap();
+            }
+        }
     }
     Ok(out)
 }

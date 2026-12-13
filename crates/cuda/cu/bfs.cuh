@@ -31,6 +31,7 @@
 #define WS_ERR_TABLE_FULL 8ull
 #define WS_ERR_DEADLOCK 16ull
 #define WS_ERR_SET_FULL 32ull
+#define WS_ERR_ACTION 512ull
 
 // the control words, warpspec_ptx::abi: the states in the level, whether the search stopped
 // (1) or paused for the host to grow a buffer (2), the depth and widest level so far, and the
@@ -193,10 +194,6 @@ struct DevSink {
         if ((err & WS_ERR_TABLE_FULL) != 0) {
             return;
         }
-        // the hook for GPU liveness: every edge of the state graph passes here, its source
-        // being the state the thread expands, so a liveness pass would record the edge (the
-        // two fingerprints, and the action for fairness) before the duplicate check below
-        // drops it
 #if WS_W == 1
         ws_u32 r = dense ? ws_dense_insert(table, cap, s[0]) : ws_insert(table, cap, fingerprint(s), err_word);
 #else
@@ -628,6 +625,9 @@ WS_FN bool ws_contains(const ws_u64* table, ws_u64 cap, ws_u64 fp) {
 /// Sink for deterministic SYMMETRY span expansion: skips states already in the read-only
 /// visited set (FpTable or CSet) and tags every remaining candidate with `(parent << 32) | ord`.
 struct SymSink {
+#if WS_VIEW_ACTIONS
+    const State* source;
+#endif
     const ws_u64* visited;
     ws_u64 cap_or_nb;
     bool use_cset;
@@ -659,6 +659,12 @@ struct SymSink {
 
     WS_FN void emit(const State& s) {
         gen_in += 1;
+#if WS_VIEW_ACTIONS
+        // Every real edge, including a hit in the read-only visited table.
+        if (!ws_actions_ok(*source, s)) {
+            err |= WS_ERR_ACTION;
+        }
+#endif
         ws_u64 fp = fingerprint(s);
         if (cap_or_nb != 0) {
             bool hit = use_cset ? ws_cset_has(visited, geo, fp) : ws_contains(visited, cap_or_nb, fp);
@@ -710,6 +716,9 @@ WS_KERNEL ws_expand_sym(const ws_u64* cur, ws_u64 base_in, ws_u64 n, ws_u64* can
         sink.parent = i;
         sink.ord = 0;
         State s = ws_load(cur + (base_in + i) * WS_W);
+#if WS_VIEW_ACTIONS
+        sink.source = &s;
+#endif
         if (successors(s, sink) == 0 && deadlock) {
             sink.err |= WS_ERR_DEADLOCK;
         }

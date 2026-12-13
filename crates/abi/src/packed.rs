@@ -91,6 +91,8 @@ pub const ERR_STATES_FULL: u64 = 64;
 pub const ERR_EDGES_FULL: u64 = 128;
 /// Liveness recording error bit: two distinct initial states share a fingerprint.
 pub const ERR_INIT: u64 = 256;
+/// A GPU step predicate failed or raised. Ordered replay must settle the first failure.
+pub const ERR_ACTION: u64 = 512;
 /// Mask of the three spec-level search error bits (as opposed to capacity bits).
 pub const SPEC_ERRORS: u64 = ERR_DEADLOCK | ERR_INVARIANT | ERR_ENCODING;
 

@@ -383,7 +383,7 @@ pub fn run_plain<D: BfsDevice>(
     cfg: &PlainConfig,
     t_setup: Instant,
 ) -> Result<PlainOutcome, D::Error> {
-    if meta.symmetry {
+    if meta.ordered_gpu_frontier() {
         return run_plain_symmetry(dev, meta, cfg, t_setup);
     }
     let n_init = meta.init_states() as u64;
@@ -762,7 +762,7 @@ fn record_table_grow(out: &mut Vec<Value>, from: u64, to: u64, ms: f64, forced: 
     }
 }
 
-/// Deterministic 1-worker BFS level loop for plain GPU searches under `SYMMETRY`.
+/// Deterministic 1-worker BFS level loop for SYMMETRY and VIEW step checks.
 ///
 /// Level 0 seeds Init in exact Init order via `submit_batch(0, 1, ..., symmetry = true)`.
 /// Every subsequent level expands parents in ordered spans against the read-only visited table,

@@ -1333,6 +1333,31 @@ fn view_refusals_name_the_reason() {
         "{:?}",
         report.notes
     );
+    for d in [Dialect::Cuda, Dialect::Msl] {
+        let target = crate::Target::Gpu(d);
+        let blocked = crate::gpu::view_properties(&m, None, target);
+        assert_eq!(blocked.len(), 1);
+        assert!(blocked[0].reason.contains("PROPERTY Live"));
+        assert!(blocked[0].reason.contains("VIEW View"));
+        let step = format!("{main}\nStep == [][n' # 2]_<<x, n, p>>\nInitial == x = 0");
+        for properties in ["Step", "Step Live", "Step Initial"] {
+            let cfg = format!(
+                "INIT Init\nNEXT Next\nCONSTANT P = {{p1, p2}}\nVIEW View\nPROPERTIES {properties}\n"
+            );
+            let (model, report) = compile_model("view-step", &[("Main", &step)], &cfg).unwrap();
+            let blockers = crate::gpu::view_properties(&model, None, target);
+            if properties == "Step" {
+                assert!(blockers.is_empty(), "{blockers:?}");
+                let low =
+                    warpspec_lir::lower_model(&emit::file(&model, &report), "step", d).unwrap();
+                assert_eq!(low.meta.view_actions().unwrap().action[0].0, "Step");
+            } else {
+                assert_eq!(blockers.len(), 1, "{blockers:?}");
+                let name = properties.split_whitespace().last().unwrap();
+                assert!(blockers[0].reason.contains(&format!("PROPERTY {name}")));
+            }
+        }
+    }
     // Pure VIEW reading only fixed variables compiles soundly alongside SYMMETRY
     let (m_fixed, _) = compile_model(
         "view-sym-fixed",

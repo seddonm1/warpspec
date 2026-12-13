@@ -95,9 +95,29 @@ const CSET_ENTRY_BITS: u64 = 7 * 64 + CSET_COUNT_SHIFT;
 /// Most entries that start in one word: every layout's entries are at least WIDE_BITS wide
 const CSET_PER_WORD: u64 = 2;
 
-/// The PTX module of `m` for `target`; `ordered_seed` inserts Init's states on one thread in
-/// Init's order, as a model with a SYMMETRY needs
-pub(crate) fn module(m: &Module, target: Target, ordered_seed: bool) -> R<Ptx> {
+/// The PTX module of `m`. SYMMETRY and VIEW step checks require Init's
+/// order and the ordered frontier, including when a view has several states.
+pub(crate) fn module(m: &Module, target: Target) -> R<Ptx> {
+    // Optimize once, including the step atoms only when the frontier checks them.
+    let mut actions = None;
+    let m = if m.meta.view
+        && !m.meta.symmetry
+        && !m.meta.pruned_checks
+        && let warpspec_lir::ir::Liveness::Lowered(l) = &m.live
+        && let live = l.meta()?
+        && live.actions_only()
+    {
+        let mut whole = m.clone();
+        whole.funcs.extend(l.funcs.iter().cloned());
+        whole.live = warpspec_lir::ir::Liveness::Off;
+        crate::live::live_entry_points(&whole, &live)?;
+        actions = Some(live);
+        warpspec_lir::opt::optimize(&whole)
+    } else {
+        warpspec_lir::opt::optimize(m)
+    };
+    let m = &m;
+    let ordered_seed = m.meta.symmetry || actions.is_some();
     entry_points(m)?;
     let cx = ModuleCx::new(m)?;
     let w = m.meta.words;
@@ -111,7 +131,11 @@ pub(crate) fn module(m: &Module, target: Target, ordered_seed: bool) -> R<Ptx> {
         w,
         pruned: PrunedCodes::of(&m.meta),
     };
-    let mut funcs = vec![
+    let mut funcs = Vec::new();
+    if let Some(live) = &actions {
+        funcs.push(crate::live::actions_fn(&cx, &mut data, live)?);
+    }
+    funcs.extend([
         k.state_fn(&mut data, FINGERPRINT_FN, "fingerprint", Class::B64)?,
         k.state_fn(&mut data, INVARIANTS_FN, "invariants_hold", Class::B32)?,
         k.cset_has_fn(),
@@ -131,9 +155,9 @@ pub(crate) fn module(m: &Module, target: Target, ordered_seed: bool) -> R<Ptx> {
         k.fingerprints(),
         k.filter(),
         k.vinsert(),
-    ];
+    ]);
     if ordered_seed {
-        funcs.push(k.expand_sym(&mut data)?);
+        funcs.push(k.expand_sym(&mut data, actions.is_some())?);
         funcs.push(k.sym_commit());
     }
     // a function is declared before the first call to it: callees come first already, and
@@ -747,6 +771,8 @@ impl Sink for BfsSink {
 /// Sink for deterministic SYMMETRY span expansion (`ws_expand_sym`): probes the read-only
 /// visited set (FpTable or CSet) and writes non-visited candidates with `(parent << 32) | ord`.
 struct SymSink {
+    /// Concrete parent of every emitted state in an action-only VIEW expansion.
+    action_source: Option<Vec<Reg>>,
     visited: Reg,
     cap_or_nb: Reg,
     use_cset: Reg,
@@ -774,6 +800,13 @@ impl Sink for SymSink {
     }
 
     fn emit(&self, b: &mut Body, state: Vec<Reg>) {
+        if let Some(s) = &self.action_source {
+            let args = s.iter().chain(&state).copied().collect();
+            let err = b
+                .call("ws_actions", Some(Class::B64), args)
+                .expect("a return register");
+            update(b, Op2::Or, It::U64, self.err, err);
+        }
         let w = state.len() as u64;
         update(b, Op2::Add, It::U64, self.gen_in, 1);
         let fp = b
@@ -1142,7 +1175,7 @@ impl Kernels<'_, '_> {
 
     /// `ws_expand_sym`: expands `cur[base_in..base_in + n]` in parallel under SYMMETRY against
     /// the read-only visited set, tagging non-visited candidates with `(local_parent << 32) | ord`
-    fn expand_sym(&self, data: &mut DataSet) -> R<Function> {
+    fn expand_sym(&self, data: &mut DataSet, actions: bool) -> R<Function> {
         const P: [&str; 12] = [
             "p_cur",
             "p_base_in",
@@ -1196,7 +1229,8 @@ impl Kernels<'_, '_> {
         let check = b.setp(Cmp::Ne, It::U64, dl, 0);
         let cs = b.op2(Op2::And, It::U64, flags, abi::FLAG_CSET);
         let use_cset = b.setp(Cmp::Ne, It::U64, cs, 0);
-        let sink = SymSink {
+        let mut sink = SymSink {
+            action_source: None,
             visited,
             cap_or_nb,
             use_cset,
@@ -1220,6 +1254,7 @@ impl Kernels<'_, '_> {
         let a = entry_addr(&mut b, cur, src_idx, self.w);
         let s = load_state(&mut b, a, self.w);
         let state = Val::Agg(s.iter().map(|&r| Val::S(r)).collect());
+        sink.action_source = actions.then_some(s);
         let f = self.cx.func("successors")?;
         let count = translate(
             self.cx,

@@ -292,6 +292,15 @@ pub struct Node {
 }
 
 impl LiveMeta {
+    /// Whether evaluating the step atoms on real transitions discharges every PROPERTY.
+    /// The separate pass still owns Init predicates, fairness and tableaux.
+    pub fn actions_only(&self) -> bool {
+        !self.action.is_empty()
+            && self.init.is_empty()
+            && self.checks.is_empty()
+            && self.fair.is_empty()
+    }
+
     /// u64 words of state atom bits per state, one at least
     pub fn state_words(&self) -> usize {
         (self.state_atoms as usize).div_ceil(64).max(1)
@@ -566,7 +575,7 @@ impl Stop {
 /// passed, because the model's `INIT_ERROR` says the cfg's VIEW fails on the initial state
 /// after them, where TLC stops (exit 75). No kernel sets it, and it sits above the bits the
 /// kernels and Metal's liveness pass use
-pub const ERR_INIT_VIEW: u64 = 1 << 9;
+pub const ERR_INIT_VIEW: u64 = 1 << 10;
 
 /// What the runner says of `ERR_INIT_VIEW`, as host/src/generated.rs `INIT_VIEW_ERROR` does
 pub const INIT_VIEW_ERROR: &str = "error evaluating the cfg's VIEW on an initial state";
@@ -688,6 +697,26 @@ impl ModelMeta {
     /// Whether the cfg's PROPERTIES need the liveness pass
     pub fn live(&self) -> bool {
         self.liveness.is_some()
+    }
+
+    /// A VIEW search whose plain GPU frontier checks every property at successor emission.
+    /// A pruned successor never reaches that sink, so retain the pruned-check refusal.
+    pub fn view_actions(&self) -> Option<&LiveMeta> {
+        match &self.liveness {
+            Some(Liveness::Lowered(l))
+                if self.view && !self.symmetry && self.pruned.is_none() && l.actions_only() =>
+            {
+                Some(l)
+            }
+            _ => None,
+        }
+    }
+
+    /// The GPU must keep the first concrete state for each orbit or view.
+    /// Reuse SYMMETRY's ordered seed and parent/ordinal winner selection
+    /// for VIEW step checks, whose source can depend on the representative.
+    pub fn ordered_gpu_frontier(&self) -> bool {
+        self.symmetry || self.view_actions().is_some()
     }
 
     pub fn init_states(&self) -> usize {
@@ -919,6 +948,7 @@ mod tests {
         // the CLI prints TLC's totals there and no Init completion line
         let view = Stop::init_view(cut);
         assert_eq!(view.err, ERR_INIT_VIEW);
+        assert_eq!(view.err & warpspec_abi::ERR_ACTION, 0);
         assert_eq!(m.init_totals(&view), Some(cut));
         assert_eq!(
             m.stop_message(&view),

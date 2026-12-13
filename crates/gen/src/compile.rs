@@ -980,7 +980,7 @@ fn compile_staged(
                 view_code(&g, n, body, kept, (int_bits, args.seq_words), &mut notes)?;
             type_lines.push(line);
             notes.push(format!(
-                "VIEW {n}: states are fingerprinted by their view, so the first state found with each view stands for it, as in TLC; where states with one view differ in their successors, invariants or deadlock, which one is kept, and so the counts and verdict, depends on the exploration order, which follows TLC's on the CPU (including across multiple threads in exact storage) but not on the GPU, which fixes no order"
+                "VIEW {n}: states are fingerprinted by their view, so the first state found with each view stands for it, as in TLC; where states with one view differ in their successors, invariants or deadlock, which one is kept, and so the counts and verdict, depends on the exploration order, which follows TLC's on the CPU in exact storage and in the GPU's ordered frontier for step checks; ordinary parallel GPU insertion fixes no order"
             ));
             Some(code)
         }
@@ -2463,7 +2463,9 @@ fn compile_staged(
     // for it: its predicates and ENABLED are that state's, and its steps go to the views of
     // its own successors. The host's graph is keyed by `fingerprint`, which hashes the view,
     // so it is that graph, and a cycle in it need not be one of the behaviors'
-    if let (Some(n), true) = (&cfg.view, live.on()) {
+    if let Some(n) = &cfg.view
+        && !live.checks.is_empty()
+    {
         notes.push(format!(
             "VIEW {n} with temporal PROPERTIES: as in TLC, the liveness graph has a node per view, standing for the first state found with it, whose successors are its edges; a cycle there need not be one of any behavior, and which state stands for a view, so the verdict, can depend on the exploration order"
         ));

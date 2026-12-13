@@ -258,7 +258,7 @@ pub fn run(
     let Some((out, cap)) = safety(&gpu, model, slots, frontier, levels, dense, &mut ran)? else {
         return Ok(Searched::Ran(ran));
     };
-    if model.live_meta().is_some() {
+    if model.meta.view_actions().is_none() && model.live_meta().is_some() {
         return live(model, &out, slots, frontier, ran);
     }
     if let Some(stop) = out.stop {
@@ -1279,6 +1279,14 @@ pub fn stage(
         r => r?,
     };
     report.timings.build_s = ran.compile_s;
+    if let Some(stop) = ran.stop
+        && stop.err & warpspec_abi::ERR_ACTION != 0
+    {
+        return Ok(Stage::Trace(crate::cuda::Found::action(
+            Gpu::Metal,
+            stop.err,
+        )));
+    }
     if opts.build_only {
         note_to(
             report,

@@ -213,7 +213,7 @@ impl Gpu {
                 .function(name)
                 .map_err(|e| SearchError::Load(e.to_string()))
         };
-        let symmetry = kernels.model().meta.symmetry;
+        let symmetry = kernels.model().meta.ordered_gpu_frontier();
         let fns = Fns {
             seed: f("ws_seed")?,
             expand: f("ws_expand")?,
@@ -747,7 +747,7 @@ impl BfsDevice for CudaBfs<'_> {
     }
 
     fn init_state(&self, slots: u64, frontier: u64, meta: &ModelMeta) -> R<PlainState> {
-        let sym = if meta.symmetry {
+        let sym = if meta.ordered_gpu_frontier() {
             let cap = frontier.max(MIN_SYM_CANDS).min(u64::from(u32::MAX));
             let mut sb = SymBufs {
                 cand: self.0.alloc(cap, self.0.w)?,
@@ -1578,6 +1578,7 @@ mod tests {
             ("WS_ERR_TABLE_FULL", ERR_TABLE_FULL),
             ("WS_ERR_DEADLOCK", ERR_DEADLOCK),
             ("WS_ERR_SET_FULL", ERR_SET_FULL),
+            ("WS_ERR_ACTION", warpspec_gpu::abi::ERR_ACTION),
         ] {
             assert!(
                 crate::KERNELS.contains(&format!("#define {name} {v}ull\n")),

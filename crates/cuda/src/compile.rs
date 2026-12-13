@@ -319,7 +319,7 @@ pub fn compile_direct_program_from_module(
     let target = target(arch)?;
     // Validate the IR against the host metadata and pruned-check soundness rules before touching
     // the cache so mismatched or unchecked modules can never receive cached kernels.
-    agrees(&lir.meta, &model.meta).map_err(CompileError::Direct)?;
+    agrees(lir, &model.meta).map_err(CompileError::Direct)?;
     if lir.meta.pruned_checks && !lir.meta.pruned_lowered {
         return Err(CompileError::Direct(Blocker::pruned_checks(
             warpspec_ptx::BACKEND,
@@ -328,11 +328,12 @@ pub fn compile_direct_program_from_module(
     let ir_digest = warpspec_lir::wire::module_digest(lir)
         .map_err(|why| CompileError::Direct(Blocker::construct(warpspec_ptx::BACKEND, why)))?;
     let agreed = format!(
-        "words={} view={} init_error={} symmetry={} pruned={:?}",
+        "words={} view={} init_error={} symmetry={} actions={:?} pruned={:?}",
         model.meta.words,
         model.meta.view,
         model.meta.view_init_error,
         model.meta.symmetry,
+        model.meta.view_actions(),
         model.meta.pruned
     );
     let which = match program {
@@ -405,11 +406,12 @@ pub fn compile_direct_program(
     let start = Instant::now();
     let target = target(arch)?;
     let agreed = format!(
-        "words={} view={} init_error={} symmetry={} pruned={:?} dense_key_bits={}",
+        "words={} view={} init_error={} symmetry={} actions={:?} pruned={:?} dense_key_bits={}",
         model.meta.words,
         model.meta.view,
         model.meta.view_init_error,
         model.meta.symmetry,
+        model.meta.view_actions(),
         model.meta.pruned,
         model.meta.dense_key_bits
     );
@@ -454,7 +456,7 @@ pub fn compile_direct_program(
         return Ok(kernels(ptx, true, false));
     }
     let lir = warpspec_ptx::lower_model(rs).map_err(CompileError::Direct)?;
-    agrees(&lir.meta, &model.meta).map_err(CompileError::Direct)?;
+    agrees(&lir, &model.meta).map_err(CompileError::Direct)?;
     let ptx = match program {
         Program::Search => warpspec_ptx::emit(&lir, target),
         Program::Simulate => warpspec_ptx::emit_simulation(&lir, target),
@@ -469,9 +471,25 @@ pub fn compile_direct_program(
 /// the state's width, and the VIEW and `INIT_ERROR`, since the host stops after Init by the
 /// metadata's, and the dense key's width, which sizes the bitmap the kernels set bits in
 fn agrees(
-    ir: &warpspec_lir::ir::Meta,
+    module: &warpspec_lir::ir::Module,
     meta: &warpspec_lir::meta::ModelMeta,
 ) -> Result<(), Blocker> {
+    let ir = &module.meta;
+    let actions = match &module.live {
+        warpspec_lir::ir::Liveness::Lowered(l) if ir.view && !ir.symmetry && !ir.pruned_checks => {
+            let live = l
+                .meta()
+                .map_err(|why| Blocker::construct(warpspec_ptx::BACKEND, why))?;
+            live.actions_only().then_some(live)
+        }
+        _ => None,
+    };
+    if actions.as_ref() != meta.view_actions() {
+        return Err(Blocker::construct(
+            warpspec_ptx::BACKEND,
+            "the IR and metadata disagree on the VIEW step checks",
+        ));
+    }
     if ir.words != meta.words as u64 {
         return Err(Blocker::construct(
             warpspec_ptx::BACKEND,
@@ -1121,6 +1139,30 @@ mod tests {
             matches!(err, CompileError::Direct(ref b) if b.reason.contains("pruned")),
             "unexpected error: {err}"
         );
+    }
+
+    /// Ordered expansion owns the step checks. A cache hit must not let
+    /// metadata route the search to the unchecked expansion instead.
+    #[test]
+    fn cached_view_steps_require_matching_action_tables() {
+        let mut m =
+            warpspec_lir::lower(include_str!("../../../model/gen/live_counter_action.rs")).unwrap();
+        m.meta.view = true;
+        m.meta.dense_key_bits = 0;
+        let low = warpspec_lir::lower_module(m, "counter", warpspec_lir::Dialect::Cuda).unwrap();
+        let mut model = Model {
+            meta: low.meta,
+            cu: low.code,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let cache = CacheDir::root(dir.path());
+        let build =
+            |model: &Model| compile_direct_from_module(model, &low.module, "sm_89", Some(&cache));
+        assert!(!build(&model).unwrap().cached);
+        assert!(build(&model).unwrap().cached);
+        model.meta.liveness = None;
+        let err = build(&model).expect_err("missing step checks");
+        assert!(matches!(err, CompileError::Direct(ref b) if b.reason.contains("VIEW step")));
     }
 
     #[test]

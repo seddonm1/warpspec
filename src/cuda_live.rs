@@ -26,7 +26,10 @@ const SKIP: &str = "rerun with --skip-liveness to check safety on the GPU, leavi
 
 /// Whether the check runs the liveness pass the cfg's PROPERTIES need
 pub fn needed(opts: &CheckOptions, meta: &ModelMeta) -> bool {
-    meta.live() && !opts.generator.skip_liveness && opts.simulate.is_none()
+    meta.live()
+        && meta.view_actions().is_none()
+        && !opts.generator.skip_liveness
+        && opts.simulate.is_none()
 }
 
 /// What keeps the model's liveness pass off the GPU before anything compiles, given whether

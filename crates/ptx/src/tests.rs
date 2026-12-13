@@ -72,9 +72,7 @@ fn models() -> Vec<(String, Module)> {
 /// The kernels `emit` builds, optimizer included, as instructions the simulator runs; the
 /// tests compare them with the interpreter of the unoptimized module
 fn ptx(m: &Module) -> Ptx {
-    let o = warpspec_lir::opt::optimize(m);
-    crate::kernels::module(&o, Target::new(89).expect("sm_89"), m.meta.symmetry)
-        .expect("the kernels")
+    crate::kernels::module(m, Target::new(89).expect("sm_89")).expect("the kernels")
 }
 
 fn state(s: &[u64]) -> Value {
@@ -472,6 +470,46 @@ fn interp_search(m: &Module, it: &Interp, limit: u64, deadlock: bool) -> Vec<Opt
             return levels;
         }
         cur = next.chunks(w).map(<[u64]>::to_vec).collect();
+    }
+}
+
+/// The counter's sole variable is its identity VIEW. OnlyInc fails on the
+/// reset to the already visited initial state, which adds no frontier entry.
+#[test]
+fn a_view_step_is_checked_before_duplicate_elimination() {
+    let mut m =
+        warpspec_lir::lower(include_str!("../../../model/gen/live_counter_action.rs")).unwrap();
+    m.meta.view = true;
+    m.meta.dense_key_bits = 0;
+    let kernels = ptx(&m);
+    let mut mc = Machine::new(&kernels);
+    let cur = mc.mem.buffer(1);
+    let next = mc.mem.buffer(8);
+    let len = mc.mem.buffer(1);
+    let table = mc.mem.buffer(16);
+    let stats = mc.mem.buffer(5);
+    let fps = mc.mem.buffer(8);
+    let keys = mc.mem.buffer(8);
+    mc.mem.write_words(cur, &m.meta.init);
+    sim(mc.launch(
+        "ws_seed",
+        &[cur, 1, next, len, 8, table, 16, stats, 0, 0],
+        1,
+    ))
+    .unwrap();
+    assert_eq!(mc.mem.words(stats, 5)[3], 0);
+    for (parent, count, err) in [(0, 1, 0), (3, 0, warpspec_abi::ERR_ACTION)] {
+        mc.mem.write_words(cur, &[parent]);
+        mc.mem.write_words(len, &[0]);
+        mc.mem.write_words(stats, &[0; 5]);
+        sim(mc.launch(
+            "ws_expand_sym",
+            &[cur, 0, 1, next, fps, keys, len, 8, table, 16, stats, 0],
+            1,
+        ))
+        .unwrap();
+        assert_eq!(mc.mem.words(len, 1), [count]);
+        assert_eq!(mc.mem.words(stats, 5), [1, 1, 0, err, 0]);
     }
 }
 
@@ -1734,8 +1772,7 @@ fn symmetry_expand_and_commit_kernels_keep_earliest_orbit_member() {
     let m = warpspec_lir::lower(&src).expect("voting lowers");
     assert!(m.meta.symmetry, "voting.rs is a SYMMETRY model");
     let target = Target::parse("sm_89").expect("target");
-    let p = crate::kernels::module(&warpspec_lir::opt::optimize(&m), target, true)
-        .expect("emit symmetry PTX module");
+    let p = crate::kernels::module(&m, target).expect("emit symmetry PTX module");
     let w = m.meta.words;
     let init = &m.meta.init;
     assert!(!init.is_empty());

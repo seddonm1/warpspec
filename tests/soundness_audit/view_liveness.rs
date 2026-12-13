@@ -544,3 +544,77 @@ fn liveness_under_a_view_with_a_constraint_checks_on_tier_0() {
         assert_tier0(backend, &[], &v, &at);
     }
 }
+
+/// The second transition reaches the initial view with n = 2. Checking only
+/// insertions misses NoTwo, while checking the representative breaks Advances.
+/// The competing n = 3 successor must lose to the first representative.
+/// The trailing sibling ensures replay stops counting at the failing step.
+#[test]
+fn view_actions_check_concrete_revisits() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("ViewStep.tla");
+    let cfg = dir.path().join("ViewStep.cfg");
+    std::fs::write(
+        &spec,
+        r#"---- MODULE ViewStep ----
+EXTENDS Naturals
+VARIABLES x, n
+vars == <<x, n>>
+Init == x = 0 /\ n = 0
+Next == \/ x' = 1 - x /\ n' = (n + 1) % 4
+        \/ x = 0 /\ x' = 1 /\ n' = 3
+        \/ x = 1 /\ UNCHANGED vars
+View == x
+Advances == [][n' = n + 1 \/ (x = 0 /\ n' = 3)]_vars
+NoTwo == [][n' # 2]_vars
+====
+"#,
+    )
+    .unwrap();
+    for (property, code, generated) in [("Advances", 0, 5), ("NoTwo", 13, 4)] {
+        std::fs::write(
+            &cfg,
+            format!("INIT Init\nNEXT Next\nVIEW View\nPROPERTY {property}\n"),
+        )
+        .unwrap();
+        let base = ["check", arg(&spec), arg(&cfg), "--json"];
+        for backend in BACKENDS.into_iter().chain(["gpu"]) {
+            let gpu = backend == "gpu";
+            let flags = if gpu {
+                vec!["--gpu"]
+            } else {
+                vec!["--cpu", "--cpu-backend", backend, "--threads", "1"]
+            };
+            let out = run(&[&base[..], &flags].concat());
+            let v = json(&out);
+            if gpu
+                && v["error"]["kind"] == "gpu_unavailable"
+                && v["gpu_ineligible"]["blockers"]
+                    .as_array()
+                    .is_some_and(|bs| !bs.is_empty() && bs.iter().all(|b| b["kind"] == "device"))
+            {
+                continue;
+            }
+            assert_eq!(out.status.code(), Some(code), "{backend}: {v}");
+            assert_eq!(counts(&v), (2, generated, 2), "{backend}: {v}");
+            if gpu {
+                assert_eq!(v["backend"], "gpu", "{v}");
+            }
+            if code == 13 {
+                assert_eq!(v["violation"]["property"], property, "{v}");
+                let path: Vec<_> = v["trace"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| {
+                        (
+                            s["vars"]["x"].as_u64().unwrap(),
+                            s["vars"]["n"].as_u64().unwrap(),
+                        )
+                    })
+                    .collect();
+                assert_eq!(path, [(0, 0), (1, 1), (0, 2)], "{v}");
+            }
+        }
+    }
+}

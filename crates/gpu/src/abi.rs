@@ -8,6 +8,7 @@ pub const ERR_ENCODING: u64 = warpspec_abi::ERR_ENCODING;
 pub const ERR_TABLE_FULL: u64 = warpspec_abi::ERR_TABLE_FULL;
 pub const ERR_DEADLOCK: u64 = warpspec_abi::ERR_DEADLOCK;
 pub const ERR_SET_FULL: u64 = warpspec_abi::ERR_SET_FULL;
+pub const ERR_ACTION: u64 = warpspec_abi::ERR_ACTION;
 
 /// Spec-level error bits that represent model violations or faults rather than buffer limits.
 pub const SPEC_ERRS: u64 = warpspec_abi::SPEC_ERRORS;
