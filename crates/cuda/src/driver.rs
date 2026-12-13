@@ -12,7 +12,7 @@
 //! context is current per thread; each call makes its device's context current first, so
 //! several devices can share a thread
 
-use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+use std::ffi::{CStr, CString, OsStr, c_char, c_int, c_uint, c_void};
 use std::fmt;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -167,7 +167,13 @@ type PrimaryCtxReleaseFn = unsafe extern "system" fn(CuDevice) -> CuResult;
 type CtxSetCurrentFn = unsafe extern "system" fn(CuContext) -> CuResult;
 type CtxSynchronizeFn = unsafe extern "system" fn() -> CuResult;
 type MemGetInfoFn = unsafe extern "system" fn(*mut usize, *mut usize) -> CuResult;
-type ModuleLoadDataFn = unsafe extern "system" fn(*mut CuModule, *const c_void) -> CuResult;
+type ModuleLoadDataExFn = unsafe extern "system" fn(
+    *mut CuModule,
+    *const c_void,
+    c_uint,
+    *mut c_int,
+    *mut *mut c_void,
+) -> CuResult;
 type ModuleUnloadFn = unsafe extern "system" fn(CuModule) -> CuResult;
 type ModuleGetFunctionFn =
     unsafe extern "system" fn(*mut CuFunction, CuModule, *const c_char) -> CuResult;
@@ -206,7 +212,7 @@ struct Api {
     ctx_set_current: CtxSetCurrentFn,
     ctx_synchronize: CtxSynchronizeFn,
     mem_get_info: MemGetInfoFn,
-    module_load_data: ModuleLoadDataFn,
+    module_load_data_ex: ModuleLoadDataExFn,
     module_unload: ModuleUnloadFn,
     module_get_function: ModuleGetFunctionFn,
     mem_alloc: MemAllocFn,
@@ -252,7 +258,7 @@ impl Api {
             ctx_set_current: sym!("cuCtxSetCurrent"),
             ctx_synchronize: sym!("cuCtxSynchronize"),
             mem_get_info: sym!("cuMemGetInfo_v2"),
-            module_load_data: sym!("cuModuleLoadData"),
+            module_load_data_ex: sym!("cuModuleLoadDataEx"),
             module_unload: sym!("cuModuleUnload"),
             module_get_function: sym!("cuModuleGetFunction"),
             mem_alloc: sym!("cuMemAlloc_v2"),
@@ -508,6 +514,30 @@ impl fmt::Debug for Device {
             .field("name", &self.info.name)
             .field("arch", &self.arch())
             .finish()
+    }
+}
+
+/// `CU_JIT_OPTIMIZATION_LEVEL` in `CUjit_option`
+const CU_JIT_OPTIMIZATION_LEVEL: c_int = 7;
+
+/// The JIT optimisation level `WARPSPEC_PTX_OPT_LEVEL` sets for loading PTX: none when it is
+/// unset or empty, so the driver keeps its default (4). Lower levels JIT a large module much
+/// faster. A value that is not 0 to 4 is the error, naming the variable
+pub fn ptx_opt_level() -> Result<Option<c_uint>, String> {
+    parse_ptx_opt_level(std::env::var_os("WARPSPEC_PTX_OPT_LEVEL").as_deref())
+}
+
+/// [`ptx_opt_level`] for `WARPSPEC_PTX_OPT_LEVEL` set to `value`
+fn parse_ptx_opt_level(value: Option<&OsStr>) -> Result<Option<c_uint>, String> {
+    let Some(value) = value.filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    match value.to_str().and_then(|v| v.parse::<c_uint>().ok()) {
+        Some(level @ 0..=4) => Ok(Some(level)),
+        _ => Err(format!(
+            "WARPSPEC_PTX_OPT_LEVEL={} is not a JIT optimisation level, 0 to 4",
+            value.to_string_lossy()
+        )),
     }
 }
 
@@ -907,13 +937,36 @@ impl Device {
         Ok((free, total))
     }
 
-    /// Loads `image` into this device's context
+    /// Loads `image` into this device's context. The driver JIT-compiles PTX at its default
+    /// optimisation level (4) unless `WARPSPEC_PTX_OPT_LEVEL` names another, 0 to 4; a
+    /// CUBIN is already compiled and loads as is
     pub fn load_module(&self, image: Image) -> Result<Module, DriverError> {
+        let level = match &image.kind {
+            ImageKind::Ptx(_) => ptx_opt_level().map_err(|why| DriverError::Invalid {
+                call: "cuModuleLoadDataEx",
+                why,
+            })?,
+            ImageKind::Cubin(..) => None,
+        };
+        let mut options = [CU_JIT_OPTIMIZATION_LEVEL];
+        // the driver reads an unsigned option's value from the pointer's bits
+        let mut values = [std::ptr::without_provenance_mut::<c_void>(
+            level.unwrap_or(0) as usize,
+        )];
+        let count = c_uint::from(level.is_some());
         self.ctx.bind()?;
         let mut raw: CuModule = std::ptr::null_mut();
-        // SAFETY: the image is NUL-terminated PTX or a CUBIN whose ELF tables lie inside it
-        self.ctx.call("cuModuleLoadData", unsafe {
-            (self.ctx.api.module_load_data)(&mut raw, image.as_ptr())
+        // SAFETY: the image is NUL-terminated PTX or a CUBIN whose ELF tables lie inside it;
+        // the driver reads `count` (0 or 1) entries of the two option arrays, which outlive
+        // the synchronous call
+        self.ctx.call("cuModuleLoadDataEx", unsafe {
+            (self.ctx.api.module_load_data_ex)(
+                &mut raw,
+                image.as_ptr(),
+                count,
+                options.as_mut_ptr(),
+                values.as_mut_ptr(),
+            )
         })?;
         Ok(Module {
             inner: Rc::new(ModuleInner {
@@ -1111,6 +1164,24 @@ impl warpspec_gpu::GpuDevice for Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ptx_opt_level_takes_zero_to_four() {
+        assert_eq!(parse_ptx_opt_level(None), Ok(None));
+        assert_eq!(parse_ptx_opt_level(Some(OsStr::new(""))), Ok(None));
+        for level in 0..=4 {
+            let v = level.to_string();
+            assert_eq!(parse_ptx_opt_level(Some(OsStr::new(&v))), Ok(Some(level)));
+        }
+        for bad in ["5", "-1", "1.0", " 1", "high"] {
+            assert_eq!(
+                parse_ptx_opt_level(Some(OsStr::new(bad))),
+                Err(format!(
+                    "WARPSPEC_PTX_OPT_LEVEL={bad} is not a JIT optimisation level, 0 to 4"
+                ))
+            );
+        }
+    }
 
     #[test]
     fn elf_checks_refuse_truncated_images() {

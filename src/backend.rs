@@ -393,6 +393,16 @@ pub fn detect_gpu(setup: GpuSetup) -> Result<GpuToolchain, NoGpu> {
         }
         None => probe_gpu(setup.device)?,
     };
+    // checked before any kernel is built, so a bad value stops the check naming the variable
+    // rather than reading as a driver that refused the model's PTX
+    if let Err(reason) = warpspec_cuda::driver::ptx_opt_level() {
+        return Err(missing(
+            reason,
+            "set WARPSPEC_PTX_OPT_LEVEL to a level from 0 to 4, or unset it for the driver's default (4)",
+        )
+        .about(SubjectKind::Env, "WARPSPEC_PTX_OPT_LEVEL")
+        .into());
+    }
 
     let build = match compiler {
         // the per-spec runner opens CUDA device 0

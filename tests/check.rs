@@ -3466,6 +3466,68 @@ fn cuda_backend_names_a_compiler() {
     );
 }
 
+/// WARPSPEC_PTX_OPT_LEVEL outside 0 to 4 stops `--gpu` with the variable named, before any
+/// kernel is built, rather than as a driver that refused the model's PTX
+#[test]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn ptx_opt_level_names_a_jit_level() {
+    let out = warpspec(&["check", "tests/specs/Jugs.tla", "--gpu", "--json"])
+        .env("WARPSPEC_PTX_OPT_LEVEL", "5")
+        .env("WARPSPEC_ARCH", "sm_120")
+        // WARPSPEC_NO_GPU, set for the runs that must stay on the CPU, would stop it first
+        .env_remove("WARPSPEC_NO_GPU")
+        .output()
+        .expect("run warpspec");
+    assert_eq!(out.status.code(), Some(1));
+    let v = json(&out);
+    assert_eq!(v["error"]["kind"], "gpu_unavailable", "{v}");
+    let b = &v["gpu_ineligible"]["blockers"][0];
+    assert_eq!(b["kind"], "device", "{v}");
+    assert_eq!(b["subject"]["name"], "WARPSPEC_PTX_OPT_LEVEL", "{v}");
+    assert_eq!(
+        b["reason"], "WARPSPEC_PTX_OPT_LEVEL=5 is not a JIT optimisation level, 0 to 4",
+        "{v}"
+    );
+}
+
+/// Each JIT optimisation level WARPSPEC_PTX_OPT_LEVEL sets loads the direct PTX emitter's
+/// kernels to the same verdict, counts and trace as the driver's default, and those to the
+/// CPU's verdict and counts: a pass and an invariant violation. The driver's own JIT cache
+/// is off, so each level compiles the PTX afresh
+#[test]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn every_ptx_opt_level_finds_the_same_states() {
+    for cfg in ["tests/specs/JugsTypeOK.cfg", "tests/specs/Jugs.cfg"] {
+        let args = ["check", "tests/specs/Jugs.tla", cfg, "--json"];
+        let cpu = json(&run(&[&args[..], &["--cpu"]].concat()));
+        let mut default = None;
+        for level in [None, Some("0"), Some("1"), Some("2"), Some("3"), Some("4")] {
+            let mut cmd = warpspec(&[&args[..], &["--gpu", "--no-cache"]].concat());
+            cmd.env("WARPSPEC_CUDA_BACKEND", "ptx")
+                .env("CUDA_CACHE_DISABLE", "1")
+                .env_remove("WARPSPEC_PTX_OPT_LEVEL");
+            if let Some(l) = level {
+                cmd.env("WARPSPEC_PTX_OPT_LEVEL", l);
+            }
+            let v = json(&cmd.output().expect("run warpspec"));
+            if v["error"]["kind"] == "gpu_unavailable" {
+                eprintln!("skipped: no GPU runs the search here: {v}");
+                return;
+            }
+            assert_eq!(v["backend"], "gpu", "{level:?}: {v}");
+            let got = verdict(&v);
+            match &default {
+                None => {
+                    assert_eq!(got["exit_code"], verdict(&cpu)["exit_code"], "{cfg}: {v}");
+                    assert_eq!(got["stats"], verdict(&cpu)["stats"], "{cfg}: {v}");
+                    default = Some(got);
+                }
+                Some(d) => assert_eq!(&got, d, "{cfg} at level {level:?}"),
+            }
+        }
+    }
+}
+
 /// cuda-oxide's kernels skip the checks TLC makes on pruned states, so a model that has them
 /// stops `--gpu` and checks on the CPU by default, where only a pruned state fails Inv. The
 /// refusal comes from the model, so a stand-in toolchain that only answers the backend's
