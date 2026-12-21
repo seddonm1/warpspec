@@ -352,8 +352,10 @@ fn attempt<'a>(
             .about(SubjectKind::Property, &first.source.name),
         );
     }
-    if input.plan.view.is_some() {
-        return Attempt::Declined(unsupported("GPU search does not support VIEW"));
+    if input.plan.view.is_some() && !input.permutations.is_empty() {
+        return Attempt::Declined(unsupported(
+            "GPU search does not support VIEW with SYMMETRY",
+        ));
     }
     let Some(registers) = ready.prove_unused() else {
         return Attempt::Declined(unsupported("finalizers need registers"));
@@ -378,8 +380,10 @@ fn attempt<'a>(
     let Some(model) = package.lir() else {
         return Attempt::Damaged(Stop::Unsupported(Mismatch::Package.to_string()));
     };
-    if model.meta.view {
-        return Attempt::Declined(unsupported("GPU search does not support VIEW"));
+    if model.meta.view && model.meta.symmetry {
+        return Attempt::Declined(unsupported(
+            "GPU search does not support VIEW with SYMMETRY",
+        ));
     }
     let Some(bound) = ready.bind_input(&input) else {
         return Attempt::Damaged(Stop::Unsupported(

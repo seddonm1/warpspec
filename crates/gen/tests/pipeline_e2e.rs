@@ -691,6 +691,20 @@ fn large_compound_set_membership_does_not_materialize() {
            /\\ r \\in Entry\n\
            /\\ s \\in SUBSET (1..16)\n\
            /\\ p \\in (1..100) \\X (1..100)\n\
+fn view_runs_on_gpu_and_matches_cpu_pass_and_violation() {
+    let dir = tempfile::tempdir().unwrap();
+    // 1. Passing VIEW that collapses an unbounded counter `step`, including multiple initial
+    //    states sharing the same view key.
+    let pass = dir.path().join("ViewPass.tla");
+    std::fs::write(
+        &pass,
+        "---- MODULE ViewPass ----\n\
+         EXTENDS Naturals\n\
+         VARIABLES x, step\n\
+         Init == x = 0 /\\ step \\in {0, 1}\n\
+         Next == x' = (x + 1) % 3 /\\ step' = step + 1\n\
+         View == x\n\
+         Inv == x < 3\n\
          ====\n",
     )
     .unwrap();
@@ -759,4 +773,130 @@ fn large_compound_set_membership_does_not_materialize() {
     let r: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(r["prints"], json!(["\"once\""]));
     assert_eq!(r["error"]["reason"], "unsupported");
+        pass.with_extension("cfg"),
+        "INIT Init\nNEXT Next\nVIEW View\nINVARIANT Inv\n",
+    )
+    .unwrap();
+
+    let cpu_pass = Command::new(binary())
+        .args(["check", "--json", "--cpu", "--cpu-backend", "interp"])
+        .arg(&pass)
+        .output()
+        .unwrap();
+    assert_eq!(cpu_pass.status.code(), Some(0), "cpu pass: {cpu_pass:?}");
+    let cpu_pass_v: Value = serde_json::from_slice(&cpu_pass.stdout).unwrap();
+
+    let gpu_pass = Command::new(binary())
+        .args(["check", "--json", "--gpu"])
+        .arg(&pass)
+        .output()
+        .unwrap();
+    let gpu_pass_v: Value = serde_json::from_slice(&gpu_pass.stdout).unwrap();
+    if gpu_pass_v["error"]["kind"] == "gpu_unavailable" {
+        return;
+    }
+    assert_eq!(gpu_pass.status.code(), Some(0), "gpu pass: {gpu_pass_v}");
+    assert_eq!(gpu_pass_v["result"], "ok", "gpu pass: {gpu_pass_v}");
+    assert!(
+        matches!(gpu_pass_v["backend"].as_str(), Some("gpu" | "metal")),
+        "gpu pass: {gpu_pass_v}"
+    );
+    assert_eq!(
+        gpu_pass_v["stats"]["distinct"],
+        cpu_pass_v["stats"]["distinct"]
+    );
+    assert_eq!(
+        gpu_pass_v["stats"]["generated"],
+        cpu_pass_v["stats"]["generated"]
+    );
+    assert_eq!(gpu_pass_v["stats"]["depth"], cpu_pass_v["stats"]["depth"]);
+
+    // 2. Violated invariant under VIEW: counts, property name, and trace must match interp.
+    let fail = dir.path().join("ViewFail.tla");
+    std::fs::write(
+        &fail,
+        "---- MODULE ViewFail ----\n\
+         EXTENDS Naturals\n\
+         VARIABLES x, step\n\
+         Init == x = 0 /\\ step = 0\n\
+         Next == x' = (x + 1) % 4 /\\ step' = step + 1\n\
+         View == x\n\
+         Inv == x < 3\n\
+         ====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fail.with_extension("cfg"),
+        "INIT Init\nNEXT Next\nVIEW View\nINVARIANT Inv\n",
+    )
+    .unwrap();
+
+    let cpu_fail = Command::new(binary())
+        .args(["check", "--json", "--cpu", "--cpu-backend", "interp"])
+        .arg(&fail)
+        .output()
+        .unwrap();
+    assert_eq!(cpu_fail.status.code(), Some(12), "cpu fail: {cpu_fail:?}");
+    let cpu_fail_v: Value = serde_json::from_slice(&cpu_fail.stdout).unwrap();
+
+    let gpu_fail = Command::new(binary())
+        .args(["check", "--json", "--gpu"])
+        .arg(&fail)
+        .output()
+        .unwrap();
+    assert_eq!(gpu_fail.status.code(), Some(12), "gpu fail: {gpu_fail:?}");
+    let gpu_fail_v: Value = serde_json::from_slice(&gpu_fail.stdout).unwrap();
+    assert!(
+        matches!(gpu_fail_v["backend"].as_str(), Some("gpu" | "metal")),
+        "gpu fail: {gpu_fail_v}"
+    );
+    assert_eq!(
+        gpu_fail_v["violation"]["property"],
+        cpu_fail_v["violation"]["property"]
+    );
+    assert_eq!(
+        gpu_fail_v["stats"]["distinct"],
+        cpu_fail_v["stats"]["distinct"]
+    );
+    assert_eq!(
+        gpu_fail_v["stats"]["generated"],
+        cpu_fail_v["stats"]["generated"]
+    );
+    assert_eq!(gpu_fail_v["trace"], cpu_fail_v["trace"]);
+
+    // 3. Initial-state VIEW evaluation error: GPU declines cleanly via Evidence::InitView
+    //    and automatic mode falls back to CPU matching interp.
+    let init_err = dir.path().join("ViewInitErr.tla");
+    std::fs::write(
+        &init_err,
+        "---- MODULE ViewInitErr ----\n\
+         EXTENDS Integers\n\
+         VARIABLE x\n\
+         Init == x = 0\n\
+         Next == x' = 1\n\
+         View == 1 \\div x\n\
+         ====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        init_err.with_extension("cfg"),
+        "INIT Init\nNEXT Next\nVIEW View\n",
+    )
+    .unwrap();
+
+    let cpu_ie = Command::new(binary())
+        .args(["check", "--json", "--cpu", "--cpu-backend", "interp"])
+        .arg(&init_err)
+        .output()
+        .unwrap();
+    let cpu_ie_v: Value = serde_json::from_slice(&cpu_ie.stdout).unwrap();
+
+    let auto_ie = Command::new(binary())
+        .args(["check", "--json"])
+        .arg(&init_err)
+        .output()
+        .unwrap();
+    assert_eq!(auto_ie.status.code(), cpu_ie.status.code());
+    let auto_ie_v: Value = serde_json::from_slice(&auto_ie.stdout).unwrap();
+    assert_eq!(auto_ie_v["result"], cpu_ie_v["result"]);
 }
