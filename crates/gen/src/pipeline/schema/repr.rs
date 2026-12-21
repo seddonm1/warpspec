@@ -389,6 +389,9 @@ pub(crate) fn repr_of(
         (Sort::Seq(s), Bounds::SeqLen { max_len, elem }) => {
             let (er, ew) = repr_of(s, elem, opts, target, tree, var)?;
             let max_len = match *max_len {
+                // A Bottom-element sequence can only ever be <<>>, so keep its cap at 0 instead
+                // of widening into un-representable empty-enum element slots.
+                _ if **s == Sort::Bottom => 0,
                 OPEN_LEN => open_seq_len(ew, opts),
                 n if opts.seq_cap_room => n
                     .checked_add(1)

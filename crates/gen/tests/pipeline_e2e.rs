@@ -641,3 +641,55 @@ fn cut_before_and_after_optimization() {
         }
     }
 }
+
+#[test]
+fn always_empty_sequence_compiles_on_cpu_and_gpu() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("EmptySeq.tla");
+    std::fs::write(
+        &spec,
+        "---- MODULE EmptySeq ----\n\
+         EXTENDS Naturals, Sequences\n\
+         VARIABLES log, q, rec\n\
+         Init == log = <<>> /\\ q = <<1, 2>> /\\ rec = [empty |-> <<>>, n |-> 0]\n\
+         Next == log' = <<>> /\\ q' = q /\\ rec' = [empty |-> <<>>, n |-> (rec.n + 1) % 3]\n\
+         Inv == Len(log) = 0 /\\ log = <<>> /\\ DOMAIN log = {} /\\ rec.empty = <<>> /\\ Len(q) = 2\n\
+         ====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        spec.with_extension("cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .unwrap();
+
+    for backend in ["interp", "jit", "rustc", "auto"] {
+        let out = Command::new(binary())
+            .args(["check", "--json", "--cpu", "--cpu-backend", backend])
+            .arg(&spec)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{backend}: {out:?}");
+        let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(r["result"], "ok", "{backend}: {r}");
+        assert_counts(&r, 4, 3, 3);
+        let expected_backend = if backend == "auto" { "jit" } else { backend };
+        assert_eq!(r["cpu_backend"], expected_backend, "{backend}: {r}");
+    }
+
+    let gpu_out = Command::new(binary())
+        .args(["check", "--json", "--gpu"])
+        .arg(&spec)
+        .output()
+        .unwrap();
+    let gpu: Value = serde_json::from_slice(&gpu_out.stdout).unwrap();
+    if gpu["error"]["kind"] != "gpu_unavailable" {
+        assert_eq!(gpu_out.status.code(), Some(0), "gpu: {gpu_out:?}");
+        assert_eq!(gpu["result"], "ok", "gpu: {gpu}");
+        assert!(
+            matches!(gpu["backend"].as_str(), Some("gpu" | "metal")),
+            "gpu: {gpu}"
+        );
+        assert_counts(&gpu, 4, 3, 3);
+    }
+}

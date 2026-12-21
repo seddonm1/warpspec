@@ -486,6 +486,10 @@ impl Rep {
                 small(k)?;
                 Rep::Fun(k, Box::new(Rep::of(range, u)?))
             }
+            // An always-empty sequence (e.g. a variable typed in {<<>>}) has element sort Bottom;
+            // its length is always 0 so no element slot is ever stored or read, and Bool supplies
+            // a valid zero-length LIR array element type.
+            Sort::Seq(e) if **e == Sort::Bottom => Rep::Seq(Box::new(Rep::Bool), 0),
             Sort::Seq(e) => Rep::Seq(Box::new(Rep::of(e, u)?), u.seq_cap),
             other @ Sort::Bottom
             | other @ Sort::Tuple(_)
