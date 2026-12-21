@@ -63,7 +63,7 @@ pub use warpspec_sema::startup::{
 };
 use warpspec_sema::startup::{CompilerView, Permutation, StartupSource, UnderSymmetry};
 use warpspec_sema::{Atom, Interner};
-use warpspec_value::canon::{AdmissionError, CanonValue, Decline, NameTable, Tree};
+use warpspec_value::canon::{AdmissionError, CanonValue, Decline, Function, NameTable, Tree};
 
 use crate::capability::CapturedInputs;
 use crate::error::{Fault, R};
@@ -72,7 +72,7 @@ use crate::load::FrozenProgram;
 use crate::par::{decode_value, encode_value, value_holds_opaque};
 use crate::startup::{FrozenChecks, Started, program_nodes};
 use crate::value::{self, Budget, Lazy, Value, visit_lazy_values};
-use warpspec_tlc_value::Normalization;
+use warpspec_tlc_value::{Dom, Normalization, RecordForm};
 
 /// Why startup's state cannot leave the machine that computed it, so nothing but that machine
 /// may continue the run
@@ -431,11 +431,16 @@ impl FrozenSemanticStore {
                             .shared_cups
                             .iter()
                             .any(|c| matches!(c.root, CupRoot::Memo(i) if i == idx));
-                        if !has_shared_cup
-                            && is_recomputable_lazy_set(&decoded)
-                            && pure_startup_definition(ops, OpId::from_index(idx))
-                        {
-                            None
+                        if !has_shared_cup && pure_startup_definition(ops, OpId::from_index(idx)) {
+                            if is_recomputable_lazy_set(&decoded) {
+                                None
+                            } else if let Ok(Some(c)) =
+                                admit_nonempty_interval_fcn(&decoded, &interner, &tree)
+                            {
+                                Some(Ok(c))
+                            } else {
+                                Some(Err(err))
+                            }
                         } else {
                             Some(Err(err))
                         }
@@ -645,6 +650,87 @@ unsafe impl StartupSource for StartupSnapshot {
             let_groups,
             request,
         })
+    }
+}
+
+/// Admits a non-empty `Dom::Interval` sequence/function (such as
+/// `Initial == [i \in 1..N |-> ...]`), or a normalized container holding one, into `tree`.
+/// Empty interval-domain functions stay declined because TLC distinguishes them from `<<>>`
+/// in record-set membership.
+fn admit_nonempty_interval_fcn(
+    v: &Value,
+    interner: &Interner,
+    tree: &Tree,
+) -> Result<Option<CanonValue>, AdmissionError> {
+    if let Ok(c) = v.to_canon(interner, tree, Budget::OUTSIDE_EVAL) {
+        return Ok(Some(c));
+    }
+    match v {
+        Value::Seq(xs, Dom::Interval | Dom::Tuple) if !xs.is_empty() => {
+            let mut elems = Vec::with_capacity(xs.len());
+            for x in xs.iter() {
+                let Some(c) = admit_nonempty_interval_fcn(x, interner, tree)? else {
+                    return Ok(None);
+                };
+                elems.push(c);
+            }
+            Ok(Some(tree.seq(elems).map_err(|e| {
+                AdmissionError::Decline(Decline::Layout(e.to_string()))
+            })?))
+        }
+        Value::Fun(kv, Dom::Interval | Dom::Listed) if !kv.is_empty() => {
+            let mut graph = Vec::with_capacity(kv.len());
+            for (k, x) in kv.iter() {
+                let Some(kc) = admit_nonempty_interval_fcn(k, interner, tree)? else {
+                    return Ok(None);
+                };
+                let Some(xc) = admit_nonempty_interval_fcn(x, interner, tree)? else {
+                    return Ok(None);
+                };
+                graph.push((kc, xc));
+            }
+            let n = graph.len();
+            let f = Function::new(tree, graph)
+                .map_err(|e| AdmissionError::Decline(Decline::Layout(e.to_string())))?;
+            match &f {
+                Function::Fun(g) if g.graph().len() == n => {
+                    Ok(Some(f.build().map_err(|e| {
+                        AdmissionError::Decline(Decline::Layout(e.to_string()))
+                    })?))
+                }
+                Function::Seq(_) => {
+                    Ok(Some(f.build().map_err(|e| {
+                        AdmissionError::Decline(Decline::Layout(e.to_string()))
+                    })?))
+                }
+                _ => Ok(None),
+            }
+        }
+        Value::Rec(fs, RecordForm::Record) if !fs.is_empty() => {
+            let mut fields = Vec::with_capacity(fs.len());
+            for (name, x) in fs.iter() {
+                let Some(xc) = admit_nonempty_interval_fcn(x, interner, tree)? else {
+                    return Ok(None);
+                };
+                fields.push((tree.names().name(name.as_str()), xc));
+            }
+            Ok(Some(tree.record(fields).map_err(|e| {
+                AdmissionError::Decline(Decline::Layout(e.to_string()))
+            })?))
+        }
+        Value::Set(xs) if v.normalization() == Normalization::Normalized => {
+            let mut members = Vec::with_capacity(xs.len());
+            for x in xs.iter() {
+                let Some(xc) = admit_nonempty_interval_fcn(x, interner, tree)? else {
+                    return Ok(None);
+                };
+                members.push(xc);
+            }
+            Ok(Some(tree.set(members).map_err(|e| {
+                AdmissionError::Decline(Decline::Layout(e.to_string()))
+            })?))
+        }
+        _ => Ok(None),
     }
 }
 
