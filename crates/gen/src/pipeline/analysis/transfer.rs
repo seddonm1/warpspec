@@ -1533,63 +1533,115 @@ impl<'a> Kit<'a> {
         }
     }
 
-    /// Membership in `Nat`, `Int`, `STRING` or `Seq(S)`, as TLC tests it without converting
-    /// the set: by the value's kind; a model value, whose test depends on its type, is a gap
+    /// Short-circuiting conjunction of `member(x_i, s_i)` in order, matching TLC's
+    /// left-to-right membership tests for compound lazy sets
+    fn all_members<'p>(
+        &self,
+        at: &Expr,
+        pairs: impl IntoIterator<Item = (Val, Val)>,
+        cx: Cx<'p>,
+    ) -> R<Flow<'p, Val>> {
+        let mut flow = self.boolean(true, cx);
+        for (x, s) in pairs {
+            flow = flow.bind(|acc, c| {
+                self.as_bool(at, &acc, c).bind(|b, c| {
+                    if !b.holds() {
+                        Ok(self.boolean(false, c))
+                    } else {
+                        self.member(at, &x, &s, c)
+                    }
+                })
+            })?;
+        }
+        Ok(flow)
+    }
+
+    fn require_set_operand(&self, at: &Expr, v: &Val) -> R<()> {
+        match v {
+            Val::Canon(c) => match c.node() {
+                Node::Set(_) => Ok(()),
+                Node::Bool(_)
+                | Node::Int(_)
+                | Node::Str(_)
+                | Node::Model(_)
+                | Node::Seq(_)
+                | Node::Rec(_)
+                | Node::Fun(_) => gap(at, LAZY_OPERAND),
+            },
+            Val::Set { .. } | Val::Lazy(_) => Ok(()),
+            Val::Int(_) | Val::Seq { .. } => gap(at, LAZY_OPERAND),
+        }
+    }
+
+    /// `SUBSET S` evaluated for membership without enumerating subsets
+    pub fn lazy_subset<'p>(&self, at: &Expr, s: &Val, cx: Cx<'p>) -> R<Flow<'p, Val>> {
+        self.require_set_operand(at, s)?;
+        Ok(Flow::ret(Val::Lazy(Lazy::Subset(Box::new(s.clone()))), cx))
+    }
+
+    /// `[S -> T]` evaluated for membership without enumerating all functions
+    pub fn lazy_func_set<'p>(&self, at: &Expr, s: &Val, t: &Val, cx: Cx<'p>) -> R<Flow<'p, Val>> {
+        let Val::Canon(sv) = s else {
+            return gap(at, "a set of functions over sets not held exactly");
+        };
+        if !matches!(sv.node(), Node::Set(_)) {
+            return gap(at, LAZY_OPERAND);
+        }
+        self.require_set_operand(at, t)?;
+        Ok(Flow::ret(
+            Val::Lazy(Lazy::FuncSet {
+                dom: sv.clone(),
+                rng: Box::new(t.clone()),
+            }),
+            cx,
+        ))
+    }
+
+    /// `[a : S, b : T, ...]` evaluated for membership without enumerating all records
+    pub fn lazy_record_set<'p>(
+        &self,
+        at: &Expr,
+        fields: Vec<(&str, Val)>,
+        cx: Cx<'p>,
+    ) -> R<Flow<'p, Val>> {
+        let mut out = Vec::with_capacity(fields.len());
+        for (name, s) in fields {
+            self.require_set_operand(at, &s)?;
+            out.push((self.field_name(at, name)?, s));
+        }
+        Ok(Flow::ret(Val::Lazy(Lazy::RecordSet(out)), cx))
+    }
+
+    /// `S \X T \X ...` evaluated for membership without enumerating all tuples
+    pub fn lazy_product<'p>(&self, at: &Expr, sets: Vec<Val>, cx: Cx<'p>) -> R<Flow<'p, Val>> {
+        for s in &sets {
+            self.require_set_operand(at, s)?;
+        }
+        Ok(Flow::ret(Val::Lazy(Lazy::Product(sets)), cx))
+    }
+
+    /// Membership in a set TLC tests without enumerating (`Nat`, `Int`, `STRING`, `Seq(S)`,
+    /// `SUBSET S`, `[D -> R]`, `[a : S, ...]`, `S \X T`)
     fn lazy_member<'p>(&self, at: &Expr, x: &Val, l: &Lazy, cx: Cx<'p>) -> R<Flow<'p, Val>> {
-        match (l, x) {
-            (Lazy::Nat | Lazy::Int, Val::Int(iv)) => {
-                let t = match l {
-                    Lazy::Nat => (iv.max() >= 0, iv.min() < 0),
-                    Lazy::Int | Lazy::Strings | Lazy::SeqOf(_) => (true, false),
-                };
-                Ok(self.either(t.0, t.1, cx))
-            }
-            (Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::SeqOf(_), Val::Lazy(_)) => {
-                identity(at, "tests membership of a set TLC holds unconverted")
-            }
-            (Lazy::SeqOf(s), Val::Seq { elem, .. }) => {
-                if let Some(e) = elem
-                    && let Node::Set(ms) = s.node()
-                {
-                    for m in ms {
-                        self.comparable_with(at, e, m)?;
+        if matches!(x, Val::Lazy(_)) {
+            return identity(at, "tests membership of a set TLC holds unconverted");
+        }
+        match l {
+            Lazy::Nat | Lazy::Int | Lazy::Strings => match (l, x) {
+                (Lazy::Nat, Val::Int(iv)) => Ok(self.either(iv.max() >= 0, iv.min() < 0, cx)),
+                (Lazy::Int, Val::Int(_)) => Ok(self.boolean(true, cx)),
+                (Lazy::Nat | Lazy::Int | Lazy::Strings, Val::Seq { .. } | Val::Set { .. })
+                | (Lazy::Strings, Val::Int(_)) => Ok(Flow::fault(at, &cx)),
+                (_, Val::Canon(v)) => match (l, v.node()) {
+                    (Lazy::Nat, Node::Int(i)) => Ok(self.boolean(i >= 0, cx)),
+                    (Lazy::Int, Node::Int(_)) | (Lazy::Strings, Node::Str(_)) => {
+                        Ok(self.boolean(true, cx))
                     }
-                }
-                Ok(self.either(true, true, cx))
-            }
-            (Lazy::Nat | Lazy::Int | Lazy::Strings, Val::Seq { .. } | Val::Set { .. })
-            | (Lazy::Strings, Val::Int(_))
-            | (Lazy::SeqOf(_), Val::Int(_) | Val::Set { .. }) => Ok(Flow::fault(at, &cx)),
-            (_, Val::Canon(v)) => {
-                let kind_ok = match (l, v.node()) {
-                    (Lazy::Nat, Node::Int(i)) => Some(i >= 0),
-                    (Lazy::Int, Node::Int(_)) | (Lazy::Strings, Node::Str(_)) => Some(true),
                     (_, Node::Model(_)) => {
-                        return gap(at, "membership of a model value in an infinite set");
-                    }
-                    (Lazy::SeqOf(s), Node::Seq(xs)) => {
-                        let mut all = true;
-                        for e in xs {
-                            match ops::mem::<_, OpError>(self.tree, e, s) {
-                                Ok(true) => {}
-                                // TLC stops at the first element outside S
-                                Ok(false) => {
-                                    all = false;
-                                    break;
-                                }
-                                Err(err) => match op_failed(at, err) {
-                                    Failed::Fault => return Ok(Flow::fault(at, &cx)),
-                                    Failed::Halt(h) => return Err(h),
-                                },
-                            }
-                        }
-                        Some(all)
-                    }
-                    (Lazy::SeqOf(_), Node::Str(_)) => {
-                        return gap(at, "membership of a string in a set of sequences");
+                        gap(at, "membership of a model value in an infinite set")
                     }
                     (
-                        Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::SeqOf(_),
+                        Lazy::Nat | Lazy::Int | Lazy::Strings,
                         Node::Bool(_)
                         | Node::Int(_)
                         | Node::Str(_)
@@ -1597,13 +1649,215 @@ impl<'a> Kit<'a> {
                         | Node::Seq(_)
                         | Node::Rec(_)
                         | Node::Fun(_),
-                    ) => None,
-                };
-                Ok(match kind_ok {
-                    Some(t) => self.boolean(t, cx),
-                    None => Flow::fault(at, &cx),
-                })
-            }
+                    ) => Ok(Flow::fault(at, &cx)),
+                    (
+                        Lazy::SeqOf(_)
+                        | Lazy::Subset(_)
+                        | Lazy::FuncSet { .. }
+                        | Lazy::RecordSet(_)
+                        | Lazy::Product(_),
+                        _,
+                    ) => unreachable!(),
+                },
+                (_, Val::Lazy(_)) => unreachable!(),
+                (
+                    Lazy::SeqOf(_)
+                    | Lazy::Subset(_)
+                    | Lazy::FuncSet { .. }
+                    | Lazy::RecordSet(_)
+                    | Lazy::Product(_),
+                    _,
+                ) => unreachable!(),
+            },
+            Lazy::SeqOf(s) => match x {
+                Val::Seq { elem, .. } => {
+                    if let Some(e) = elem
+                        && let Val::Canon(c) = s.as_ref()
+                        && let Node::Set(ms) = c.node()
+                    {
+                        for m in ms {
+                            self.comparable_with(at, e, m)?;
+                        }
+                    }
+                    Ok(self.either(true, true, cx))
+                }
+                Val::Int(_) | Val::Set { .. } => Ok(Flow::fault(at, &cx)),
+                Val::Canon(v) => match v.node() {
+                    Node::Model(_) => gap(at, "membership of a model value in an infinite set"),
+                    Node::Str(_) => gap(at, "membership of a string in a set of sequences"),
+                    Node::Seq(xs) => self.all_members(
+                        at,
+                        xs.iter().map(|e| (Val::Canon(e.clone()), (**s).clone())),
+                        cx,
+                    ),
+                    Node::Bool(_) | Node::Int(_) | Node::Set(_) | Node::Rec(_) | Node::Fun(_) => {
+                        Ok(Flow::fault(at, &cx))
+                    }
+                },
+                Val::Lazy(_) => unreachable!(),
+            },
+            Lazy::Subset(base) => match x {
+                Val::Set { elem, .. } => {
+                    let Some(e) = elem else {
+                        return Ok(self.boolean(true, cx));
+                    };
+                    if let Val::Canon(c) = base.as_ref()
+                        && let Node::Set(ms) = c.node()
+                    {
+                        for m in ms {
+                            self.comparable_with(at, e, m)?;
+                        }
+                    }
+                    Ok(self.either(true, true, cx))
+                }
+                Val::Int(_) | Val::Seq { .. } => Ok(Flow::fault(at, &cx)),
+                Val::Canon(v) => match v.node() {
+                    Node::Model(_) => gap(at, "membership of a model value in a powerset"),
+                    Node::Set(xs) => self.all_members(
+                        at,
+                        xs.iter().map(|e| (Val::Canon(e.clone()), (**base).clone())),
+                        cx,
+                    ),
+                    Node::Bool(_)
+                    | Node::Int(_)
+                    | Node::Str(_)
+                    | Node::Seq(_)
+                    | Node::Rec(_)
+                    | Node::Fun(_) => Ok(Flow::fault(at, &cx)),
+                },
+                Val::Lazy(_) => unreachable!(),
+            },
+            Lazy::FuncSet { dom, rng } => match x {
+                Val::Int(_) | Val::Set { .. } => Ok(self.boolean(false, cx)),
+                Val::Seq { len, elem } => {
+                    let Node::Set(keys) = dom.node() else {
+                        return gap(at, LAZY_OPERAND);
+                    };
+                    let is_seq_dom = keys.iter().enumerate().all(
+                        |(i, k)| matches!(k.node(), Node::Int(n) if i64::from(n) == (i as i64) + 1),
+                    );
+                    let n = keys.len() as i64;
+                    if !is_seq_dom || n < len.min() || n > len.max() {
+                        return Ok(self.boolean(false, cx));
+                    }
+                    if n == 0 {
+                        return Ok(self.either(true, len.max() > 0, cx));
+                    }
+                    if let Some(e) = elem
+                        && let Val::Canon(c) = rng.as_ref()
+                        && let Node::Set(ms) = c.node()
+                    {
+                        for m in ms {
+                            self.comparable_with(at, e, m)?;
+                        }
+                    }
+                    Ok(self.either(true, true, cx))
+                }
+                Val::Canon(v) => match v.node() {
+                    Node::Model(_) => gap(at, "membership of a model value in a function set"),
+                    Node::Str(_) => gap(at, "membership of a string in a function set"),
+                    Node::Bool(_) | Node::Int(_) | Node::Set(_) => Ok(self.boolean(false, cx)),
+                    Node::Seq(_) | Node::Rec(_) | Node::Fun(_) => {
+                        let have = match ops::domain::<_, OpError>(self.tree, v) {
+                            Ok(d) => d,
+                            Err(err) => match op_failed(at, err) {
+                                Failed::Fault => return Ok(Flow::fault(at, &cx)),
+                                Failed::Halt(h) => return Err(h),
+                            },
+                        };
+                        match self.tree.eq(&have, dom) {
+                            Ok(false) => return Ok(self.boolean(false, cx)),
+                            Ok(true) => {}
+                            Err(err) => match check_failed(at, err) {
+                                Failed::Fault => return Ok(Flow::fault(at, &cx)),
+                                Failed::Halt(h) => return Err(h),
+                            },
+                        }
+                        let Node::Set(keys) = dom.node() else {
+                            return gap(at, LAZY_OPERAND);
+                        };
+                        let mut pairs = Vec::with_capacity(keys.len());
+                        for k in keys {
+                            let val = match ops::apply::<_, OpError>(self.tree, v, k) {
+                                Ok(val) => val,
+                                Err(err) => match op_failed(at, err) {
+                                    Failed::Fault => return Ok(Flow::fault(at, &cx)),
+                                    Failed::Halt(h) => return Err(h),
+                                },
+                            };
+                            pairs.push((Val::Canon(val), (**rng).clone()));
+                        }
+                        self.all_members(at, pairs, cx)
+                    }
+                },
+                Val::Lazy(_) => unreachable!(),
+            },
+            Lazy::RecordSet(fs) => match x {
+                Val::Int(_) | Val::Set { .. } | Val::Seq { .. } => Ok(self.boolean(false, cx)),
+                Val::Canon(v) => match v.node() {
+                    Node::Model(_) => gap(at, "membership of a model value in a record set"),
+                    Node::Seq([]) => gap(at, "record-set membership of an empty sequence"),
+                    Node::Fun(_) => gap(at, "record-set membership without a known record form"),
+                    Node::Bool(_) | Node::Int(_) | Node::Str(_) | Node::Set(_) | Node::Seq(_) => {
+                        Ok(self.boolean(false, cx))
+                    }
+                    Node::Rec(kvs) => {
+                        if kvs.len() != fs.len() {
+                            return Ok(self.boolean(false, cx));
+                        }
+                        let mut pairs = Vec::with_capacity(fs.len());
+                        for (name, set) in fs {
+                            let Some((_, val)) = kvs.iter().find(|(n, _)| n == name) else {
+                                return Ok(self.boolean(false, cx));
+                            };
+                            pairs.push((Val::Canon(val.clone()), set.clone()));
+                        }
+                        self.all_members(at, pairs, cx)
+                    }
+                },
+                Val::Lazy(_) => unreachable!(),
+            },
+            Lazy::Product(factors) => match x {
+                Val::Int(_) | Val::Set { .. } => Ok(self.boolean(false, cx)),
+                Val::Seq { len, elem } => {
+                    let n = factors.len() as i64;
+                    if n < len.min() || n > len.max() {
+                        return Ok(self.boolean(false, cx));
+                    }
+                    if let Some(e) = elem {
+                        for fac in factors {
+                            if let Val::Canon(c) = fac
+                                && let Node::Set(ms) = c.node()
+                            {
+                                for m in ms {
+                                    self.comparable_with(at, e, m)?;
+                                }
+                            }
+                        }
+                    }
+                    Ok(self.either(true, true, cx))
+                }
+                Val::Canon(v) => match v.node() {
+                    Node::Model(_) => gap(at, "membership of a model value in a product"),
+                    Node::Seq(xs) => {
+                        if xs.len() != factors.len() {
+                            return Ok(self.boolean(false, cx));
+                        }
+                        let pairs = xs
+                            .iter()
+                            .zip(factors.iter())
+                            .map(|(e, f)| (Val::Canon(e.clone()), f.clone()));
+                        self.all_members(at, pairs, cx)
+                    }
+                    Node::Bool(_)
+                    | Node::Int(_)
+                    | Node::Str(_)
+                    | Node::Set(_)
+                    | Node::Rec(_)
+                    | Node::Fun(_) => Ok(self.boolean(false, cx)),
+                },
+                Val::Lazy(_) => unreachable!(),
+            },
         }
     }
 
@@ -1854,9 +2108,14 @@ impl<'a> Kit<'a> {
     pub fn is_finite<'p>(&self, at: &Expr, a: &Val, cx: Cx<'p>) -> R<Flow<'p, Val>> {
         match a {
             Val::Lazy(Lazy::Nat | Lazy::Int) => Ok(self.boolean(false, cx)),
-            Val::Lazy(Lazy::Strings | Lazy::SeqOf(_)) => {
-                gap(at, "IsFiniteSet of a set TLC holds unconverted")
-            }
+            Val::Lazy(
+                Lazy::Strings
+                | Lazy::SeqOf(_)
+                | Lazy::Subset(_)
+                | Lazy::FuncSet { .. }
+                | Lazy::RecordSet(_)
+                | Lazy::Product(_),
+            ) => gap(at, "IsFiniteSet of a set TLC holds unconverted"),
             Val::Set { .. } => Ok(self.boolean(true, cx)),
             Val::Canon(c) => match c.node() {
                 Node::Set(_) => Ok(self.boolean(true, cx)),
@@ -2694,11 +2953,11 @@ impl<'a> Kit<'a> {
         self.str_lit(at, &text, cx)
     }
 
-    /// `Seq(S)` of a canonical set, which TLC holds unconverted
+    /// `Seq(S)` of a set, which TLC holds unconverted
     pub fn seq_set<'p>(&self, at: &Expr, s: &Val, cx: Cx<'p>) -> R<Flow<'p, Val>> {
         match s {
             Val::Canon(c) => match c.node() {
-                Node::Set(_) => Ok(Flow::ret(Val::Lazy(Lazy::SeqOf(c.clone())), cx)),
+                Node::Set(_) => Ok(Flow::ret(Val::Lazy(Lazy::SeqOf(Box::new(s.clone()))), cx)),
                 Node::Bool(_)
                 | Node::Int(_)
                 | Node::Str(_)
@@ -2707,9 +2966,10 @@ impl<'a> Kit<'a> {
                 | Node::Rec(_)
                 | Node::Fun(_) => gap(at, "Seq of a value that is no set"),
             },
-            Val::Int(_) | Val::Seq { .. } | Val::Set { .. } | Val::Lazy(_) => {
-                gap(at, "Seq of a set not held exactly")
+            Val::Set { .. } | Val::Lazy(_) => {
+                Ok(Flow::ret(Val::Lazy(Lazy::SeqOf(Box::new(s.clone()))), cx))
             }
+            Val::Int(_) | Val::Seq { .. } => gap(at, "Seq of a value that is no set"),
         }
     }
 
