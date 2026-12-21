@@ -55,6 +55,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use warpspec_abi::effect_gate::EffectCount;
+use warpspec_sema::hir::{BuiltinId, Expr, ExprKind, OpId, Ops};
 use warpspec_sema::jvm::EnumerableRandom;
 pub use warpspec_sema::startup::{
     CanonStartup, CheckerOptions, CompileRequest, CompileTarget, CompilerInput, EffectGrant,
@@ -70,7 +71,8 @@ use crate::eval::{Draws, Machine, Queue, Register};
 use crate::load::FrozenProgram;
 use crate::par::{decode_value, encode_value, value_holds_opaque};
 use crate::startup::{FrozenChecks, Started, program_nodes};
-use crate::value::{self, Budget, Value, visit_lazy_values};
+use crate::value::{self, Budget, Lazy, Value, visit_lazy_values};
+use warpspec_tlc_value::Normalization;
 
 /// Why startup's state cannot leave the machine that computed it, so nothing but that machine
 /// may continue the run
@@ -389,22 +391,58 @@ impl FrozenSemanticStore {
     /// Projects startup's frozen values across the `Value::to_canon` seam into a single
     /// [`Tree`] ranked in TLC's intern order, keeping per-slot admission results so unused
     /// identity-sensitive values do not decline the whole run, and hands `also` the same
-    /// admission for the encoded values it reads
+    /// admission for the encoded values it reads.
+    ///
+    /// A pure, stateless constant definition whose startup memo is a deterministic lazy set
+    /// (such as `1..N`, `[D -> R]`, `[a: S, b: T]`, `SUBSET S`, or `S \X T`) is left unmemoized
+    /// so the compiler evaluates its HIR body directly under the pipeline's exact TLC rules
+    /// rather than rejecting the memo as non-canonical.
     fn canonicalize<T>(
         &self,
+        ops: &Ops,
         also: impl FnOnce(&dyn Fn(&[u8]) -> Result<CanonValue, AdmissionError>) -> T,
     ) -> (CanonStartup, T) {
         let interner = Interner::with_order(self.names.iter().cloned());
         let atoms: Vec<Atom> = self.names.iter().map(|n| interner.atom(n)).collect();
         let tree = Tree::new(NameTable::new(self.names.iter().map(String::as_str)));
+        let decode_one = |bytes: &[u8]| -> Result<Value, AdmissionError> {
+            decode_value(bytes, &atoms, &interner, Budget::OUTSIDE_EVAL)
+                .map_err(|e| AdmissionError::Decline(Decline::Layout(e.to_string())))
+        };
         let admit_bytes = |bytes: &[u8]| -> Result<CanonValue, AdmissionError> {
-            let v = decode_value(bytes, &atoms, &interner, Budget::OUTSIDE_EVAL)
-                .map_err(|e| AdmissionError::Decline(Decline::Layout(e.to_string())))?;
-            v.to_canon(&interner, &tree, Budget::OUTSIDE_EVAL)
+            decode_one(bytes)?.to_canon(&interner, &tree, Budget::OUTSIDE_EVAL)
         };
         let admit = |range: &Range<usize>| admit_bytes(&self.buf[range.clone()]);
         let cfg = self.cfg.iter().map(admit).collect();
-        let memos = self.memos.iter().map(|r| r.as_ref().map(admit)).collect();
+        let memos = self
+            .memos
+            .iter()
+            .enumerate()
+            .map(|(idx, r)| {
+                let range = r.as_ref()?;
+                let decoded = match decode_one(&self.buf[range.clone()]) {
+                    Ok(v) => v,
+                    Err(err) => return Some(Err(err)),
+                };
+                match decoded.to_canon(&interner, &tree, Budget::OUTSIDE_EVAL) {
+                    Ok(c) => Some(Ok(c)),
+                    Err(err) => {
+                        let has_shared_cup = self
+                            .shared_cups
+                            .iter()
+                            .any(|c| matches!(c.root, CupRoot::Memo(i) if i == idx));
+                        if !has_shared_cup
+                            && is_recomputable_lazy_set(&decoded)
+                            && pure_startup_definition(ops, OpId::from_index(idx))
+                        {
+                            None
+                        } else {
+                            Some(Err(err))
+                        }
+                    }
+                }
+            })
+            .collect();
         let rec_doms = self
             .rec_doms
             .iter()
@@ -582,9 +620,9 @@ unsafe impl StartupSource for StartupSnapshot {
             Draws::None | Draws::Other => {}
         }
         let (exprs, let_groups) = program_nodes(&self.program);
-        let (startup, thawed) = self
-            .store
-            .canonicalize(|admit| self.checks.thaw(&exprs, admit));
+        let (startup, thawed) = self.store.canonicalize(&self.program.hir.ops, |admit| {
+            self.checks.thaw(&exprs, admit)
+        });
         let (checks, actions, temporal) = thawed?;
         let permutations = self
             .permutations
@@ -608,4 +646,131 @@ unsafe impl StartupSource for StartupSnapshot {
             request,
         })
     }
+}
+
+/// Whether `v` is a deterministic, stateless lazy set (such as `1..N`, `[D -> R]`,
+/// `[a: S, b: T]`, `SUBSET S`, `S \X T`, `Seq(S)`, `Nat`, `Int`, or `STRING`) that the
+/// compiled pipeline can re-evaluate directly from a pure HIR definition without losing
+/// TLC's semantics or touching heap-order / shared-union identity
+fn is_recomputable_lazy_set(v: &Value) -> bool {
+    let Value::Lazy(lazy) = v else {
+        return false;
+    };
+    match lazy.as_ref() {
+        Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => true,
+        Lazy::Subset(inner) | Lazy::Seq(inner) => is_recomputable_lazy_part(inner),
+        Lazy::FunSet(d, r) => is_recomputable_lazy_part(d) && is_recomputable_lazy_part(r),
+        Lazy::RecSet(fs) => fs.iter().all(|(_, s)| is_recomputable_lazy_part(s)),
+        Lazy::Product(ps) => ps.iter().all(is_recomputable_lazy_part),
+        _ => false,
+    }
+}
+
+fn is_recomputable_lazy_part(v: &Value) -> bool {
+    match v {
+        Value::Lazy(_) => is_recomputable_lazy_set(v),
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => true,
+        Value::Set(xs) => {
+            v.normalization() == Normalization::Normalized
+                && xs.iter().all(is_recomputable_lazy_part)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `id` is a parameterless, constant, non-recursive definition whose HIR body
+/// performs no effects, register reads, randomness, or opaque/Java calls, so re-evaluating
+/// it during compilation is indistinguishable from reading its startup memo
+fn pure_startup_definition(ops: &Ops, id: OpId) -> bool {
+    let op = &ops[id];
+    if !op.params.is_empty()
+        || !op.constant
+        || op.recursive
+        || op.rec_fn
+        || op.rec_dom_owner.is_some()
+    {
+        return false;
+    }
+    let mut visited = vec![false; ops.len()];
+    visited[id.index()] = true;
+    pure_startup_expr(ops, &op.body, &mut visited)
+}
+
+fn pure_startup_expr(ops: &Ops, e: &Expr, visited: &mut [bool]) -> bool {
+    match &e.kind {
+        ExprKind::EvalError(_)
+        | ExprKind::Unsupported(_)
+        | ExprKind::Var(_)
+        | ExprKind::Primed(_)
+        | ExprKind::Prime(_)
+        | ExprKind::Fresh(_)
+        | ExprKind::OpRef(_)
+        | ExprKind::Enabled(_)
+        | ExprKind::Temporal(..)
+        | ExprKind::SquareAct(..)
+        | ExprKind::AngleAct(..)
+        | ExprKind::Compose(..)
+        | ExprKind::Unchanged(_) => return false,
+        ExprKind::Builtin(b, _) if !pure_startup_builtin(*b) => return false,
+        ExprKind::Call(callee, _) => {
+            let op = &ops[*callee];
+            if !op.constant || op.recursive || op.rec_fn || op.rec_dom_owner.is_some() {
+                return false;
+            }
+            if !visited[callee.index()] {
+                visited[callee.index()] = true;
+                if !pure_startup_expr(ops, &op.body, visited) {
+                    return false;
+                }
+            }
+        }
+        _ => {}
+    }
+    let mut ok = true;
+    e.each_child(&mut |child| {
+        if ok && !pure_startup_expr(ops, child, visited) {
+            ok = false;
+        }
+    });
+    ok
+}
+
+fn pure_startup_builtin(b: BuiltinId) -> bool {
+    matches!(
+        b,
+        BuiltinId::Plus
+            | BuiltinId::Minus
+            | BuiltinId::Times
+            | BuiltinId::Div
+            | BuiltinId::Mod
+            | BuiltinId::Pow
+            | BuiltinId::Lt
+            | BuiltinId::Gt
+            | BuiltinId::Le
+            | BuiltinId::Ge
+            | BuiltinId::Range
+            | BuiltinId::Neg
+            | BuiltinId::Nat
+            | BuiltinId::IntSet
+            | BuiltinId::Union
+            | BuiltinId::Intersect
+            | BuiltinId::SetMinus
+            | BuiltinId::Subseteq
+            | BuiltinId::Subset
+            | BuiltinId::BigUnion
+            | BuiltinId::Domain
+            | BuiltinId::Boolean
+            | BuiltinId::Strings
+            | BuiltinId::Seq
+            | BuiltinId::Len
+            | BuiltinId::Concat
+            | BuiltinId::Append
+            | BuiltinId::Head
+            | BuiltinId::Tail
+            | BuiltinId::SubSeq
+            | BuiltinId::IsFiniteSet
+            | BuiltinId::Cardinality
+            | BuiltinId::ColonGt
+            | BuiltinId::AtAt
+    )
 }

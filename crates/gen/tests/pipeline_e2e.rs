@@ -641,3 +641,82 @@ fn cut_before_and_after_optimization() {
         }
     }
 }
+
+#[test]
+fn pure_startup_interval_definition_compiles_on_cpu_and_gpu() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("NamedInterval.tla");
+    std::fs::write(
+        &spec,
+        "---- MODULE NamedInterval ----\n\
+         EXTENDS Naturals\n\
+         CONSTANT N\n\
+         VARIABLE x\n\
+         Reqs == 1..N\n\
+         Init == x \\in Reqs\n\
+         Next == \\E r \\in Reqs : x' = r\n\
+         Inv == x \\in Reqs\n\
+         ====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        spec.with_extension("cfg"),
+        "CONSTANT N = 3\nINIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .unwrap();
+
+    for backend in ["interp", "jit", "rustc", "auto"] {
+        let out = Command::new(binary())
+            .args(["check", "--json", "--cpu", "--cpu-backend", backend])
+            .arg(&spec)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{backend}: {out:?}");
+        let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(r["result"], "ok", "{backend}: {r}");
+        assert_counts(&r, 12, 3, 1);
+        let expected_backend = if backend == "auto" { "jit" } else { backend };
+        assert_eq!(r["cpu_backend"], expected_backend, "{backend}: {r}");
+    }
+
+    let gpu_out = Command::new(binary())
+        .args(["check", "--json", "--gpu"])
+        .arg(&spec)
+        .output()
+        .unwrap();
+    let gpu: Value = serde_json::from_slice(&gpu_out.stdout).unwrap();
+    if gpu["error"]["kind"] != "gpu_unavailable" {
+        assert_eq!(gpu_out.status.code(), Some(0), "gpu: {gpu_out:?}");
+        assert_eq!(gpu["result"], "ok", "gpu: {gpu}");
+        assert!(
+            matches!(gpu["backend"].as_str(), Some("gpu" | "metal")),
+            "gpu: {gpu}"
+        );
+        assert_counts(&gpu, 12, 3, 1);
+    }
+
+    // An effectful interval definition must still be rejected at startup admission so its
+    // side effect is never replayed during compilation.
+    let noisy = dir.path().join("NoisyInterval.tla");
+    std::fs::write(
+        &noisy,
+        "---- MODULE NoisyInterval ----\n\
+         EXTENDS Naturals, TLC\n\
+         VARIABLE x\n\
+         Reqs == IF PrintT(\"once\") THEN 1..2 ELSE 1..2\n\
+         Init == x \\in Reqs\n\
+         Next == x' = x\n\
+         ====\n",
+    )
+    .unwrap();
+    std::fs::write(noisy.with_extension("cfg"), "INIT Init\nNEXT Next\n").unwrap();
+    let out = Command::new(binary())
+        .args(["check", "--json", "--cpu", "--cpu-backend", "jit"])
+        .arg(&noisy)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "noisy: {out:?}");
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(r["prints"], json!(["\"once\""]));
+    assert_eq!(r["error"]["reason"], "unsupported");
+}
