@@ -654,65 +654,12 @@ fn always_empty_sequence_compiles_on_cpu_and_gpu() {
          Init == log = <<>> /\\ q = <<1, 2>> /\\ rec = [empty |-> <<>>, n |-> 0]\n\
          Next == log' = <<>> /\\ q' = q /\\ rec' = [empty |-> <<>>, n |-> (rec.n + 1) % 3]\n\
          Inv == Len(log) = 0 /\\ log = <<>> /\\ DOMAIN log = {} /\\ rec.empty = <<>> /\\ Len(q) = 2\n\
-fn pure_startup_interval_definition_compiles_on_cpu_and_gpu() {
-    let dir = tempfile::tempdir().unwrap();
-    let spec = dir.path().join("NamedInterval.tla");
-    std::fs::write(
-        &spec,
-        "---- MODULE NamedInterval ----\n\
-         EXTENDS Naturals\n\
-         CONSTANT N\n\
-         VARIABLE x\n\
-         Reqs == 1..N\n\
-         Init == x \\in Reqs\n\
-         Next == \\E r \\in Reqs : x' = r\n\
-         Inv == x \\in Reqs\n\
-fn large_compound_set_membership_does_not_materialize() {
-    let dir = tempfile::tempdir().unwrap();
-    let spec = dir.path().join("LargeTypeOK.tla");
-    std::fs::write(
-        &spec,
-        "---- MODULE LargeTypeOK ----\n\
-         EXTENDS Naturals, Sequences\n\
-         VARIABLES f, r, s, p\n\
-         Entry == [a: 0..99, b: 0..99]\n\
-         Init ==\n\
-           /\\ f = [i \\in 1..4 |-> [a |-> i, b |-> 0]]\n\
-           /\\ r = [a |-> 0, b |-> 1]\n\
-           /\\ s = {1, 2}\n\
-           /\\ p = <<1, 2>>\n\
-         Next ==\n\
-           /\\ f' = [f EXCEPT ![1].b = (@ + 1) % 3]\n\
-           /\\ r' = [r EXCEPT !.a = (@ + 1) % 3]\n\
-           /\\ s' = s\n\
-           /\\ p' = p\n\
-         TypeOK ==\n\
-           /\\ f \\in [1..4 -> Entry]\n\
-           /\\ r \\in Entry\n\
-           /\\ s \\in SUBSET (1..16)\n\
-           /\\ p \\in (1..100) \\X (1..100)\n\
-fn view_runs_on_gpu_and_matches_cpu_pass_and_violation() {
-    let dir = tempfile::tempdir().unwrap();
-    // 1. Passing VIEW that collapses an unbounded counter `step`, including multiple initial
-    //    states sharing the same view key.
-    let pass = dir.path().join("ViewPass.tla");
-    std::fs::write(
-        &pass,
-        "---- MODULE ViewPass ----\n\
-         EXTENDS Naturals\n\
-         VARIABLES x, step\n\
-         Init == x = 0 /\\ step \\in {0, 1}\n\
-         Next == x' = (x + 1) % 3 /\\ step' = step + 1\n\
-         View == x\n\
-         Inv == x < 3\n\
          ====\n",
     )
     .unwrap();
     std::fs::write(
         spec.with_extension("cfg"),
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
-        "CONSTANT N = 3\nINIT Init\nNEXT Next\nINVARIANT Inv\n",
-        "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
     )
     .unwrap();
 
@@ -726,7 +673,6 @@ fn view_runs_on_gpu_and_matches_cpu_pass_and_violation() {
         let r: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(r["result"], "ok", "{backend}: {r}");
         assert_counts(&r, 4, 3, 3);
-        assert_counts(&r, 12, 3, 1);
         let expected_backend = if backend == "auto" { "jit" } else { backend };
         assert_eq!(r["cpu_backend"], expected_backend, "{backend}: {r}");
     }
@@ -746,6 +692,58 @@ fn view_runs_on_gpu_and_matches_cpu_pass_and_violation() {
         );
         assert_counts(&gpu, 4, 3, 3);
     }
+}
+
+#[test]
+fn pure_startup_interval_definition_compiles_on_cpu_and_gpu() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("NamedInterval.tla");
+    std::fs::write(
+        &spec,
+        "---- MODULE NamedInterval ----\n\
+         EXTENDS Naturals\n\
+         CONSTANT N\n\
+         VARIABLE x\n\
+         Reqs == 1..N\n\
+         Init == x \\in Reqs\n\
+         Next == \\E r \\in Reqs : x' = r\n\
+         Inv == x \\in Reqs\n\
+         ====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        spec.with_extension("cfg"),
+        "CONSTANT N = 3\nINIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .unwrap();
+
+    for backend in ["interp", "jit", "rustc", "auto"] {
+        let out = Command::new(binary())
+            .args(["check", "--json", "--cpu", "--cpu-backend", backend])
+            .arg(&spec)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{backend}: {out:?}");
+        let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(r["result"], "ok", "{backend}: {r}");
+        assert_counts(&r, 12, 3, 1);
+        let expected_backend = if backend == "auto" { "jit" } else { backend };
+        assert_eq!(r["cpu_backend"], expected_backend, "{backend}: {r}");
+    }
+
+    let gpu_out = Command::new(binary())
+        .args(["check", "--json", "--gpu"])
+        .arg(&spec)
+        .output()
+        .unwrap();
+    let gpu: Value = serde_json::from_slice(&gpu_out.stdout).unwrap();
+    if gpu["error"]["kind"] != "gpu_unavailable" {
+        assert_eq!(gpu_out.status.code(), Some(0), "gpu: {gpu_out:?}");
+        assert_eq!(gpu["result"], "ok", "gpu: {gpu}");
+        assert!(
+            matches!(gpu["backend"].as_str(), Some("gpu" | "metal")),
+            "gpu: {gpu}"
+        );
         assert_counts(&gpu, 12, 3, 1);
     }
 
@@ -773,6 +771,92 @@ fn view_runs_on_gpu_and_matches_cpu_pass_and_violation() {
     let r: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(r["prints"], json!(["\"once\""]));
     assert_eq!(r["error"]["reason"], "unsupported");
+}
+
+#[test]
+fn large_compound_set_membership_does_not_materialize() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("LargeTypeOK.tla");
+    std::fs::write(
+        &spec,
+        "---- MODULE LargeTypeOK ----\n\
+         EXTENDS Naturals, Sequences\n\
+         VARIABLES f, r, s, p\n\
+         Entry == [a: 0..99, b: 0..99]\n\
+         Init ==\n\
+           /\\ f = [i \\in 1..4 |-> [a |-> i, b |-> 0]]\n\
+           /\\ r = [a |-> 0, b |-> 1]\n\
+           /\\ s = {1, 2}\n\
+           /\\ p = <<1, 2>>\n\
+         Next ==\n\
+           /\\ f' = [f EXCEPT ![1].b = (@ + 1) % 3]\n\
+           /\\ r' = [r EXCEPT !.a = (@ + 1) % 3]\n\
+           /\\ s' = s\n\
+           /\\ p' = p\n\
+         TypeOK ==\n\
+           /\\ f \\in [1..4 -> Entry]\n\
+           /\\ r \\in Entry\n\
+           /\\ s \\in SUBSET (1..16)\n\
+           /\\ p \\in (1..100) \\X (1..100)\n\
+         ====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        spec.with_extension("cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
+    )
+    .unwrap();
+
+    for backend in ["interp", "jit", "rustc", "auto"] {
+        let out = Command::new(binary())
+            .args(["check", "--json", "--cpu", "--cpu-backend", backend])
+            .arg(&spec)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{backend}: {out:?}");
+        let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(r["result"], "ok", "{backend}: {r}");
+        assert_counts(&r, 4, 3, 3);
+        let expected_backend = if backend == "auto" { "jit" } else { backend };
+        assert_eq!(r["cpu_backend"], expected_backend, "{backend}: {r}");
+    }
+
+    let gpu_out = Command::new(binary())
+        .args(["check", "--json", "--gpu"])
+        .arg(&spec)
+        .output()
+        .unwrap();
+    let gpu: Value = serde_json::from_slice(&gpu_out.stdout).unwrap();
+    if gpu["error"]["kind"] != "gpu_unavailable" {
+        assert_eq!(gpu_out.status.code(), Some(0), "gpu: {gpu_out:?}");
+        assert_eq!(gpu["result"], "ok", "gpu: {gpu}");
+        assert!(
+            matches!(gpu["backend"].as_str(), Some("gpu" | "metal")),
+            "gpu: {gpu}"
+        );
+        assert_counts(&gpu, 4, 3, 3);
+    }
+}
+
+#[test]
+fn view_runs_on_gpu_and_matches_cpu_pass_and_violation() {
+    let dir = tempfile::tempdir().unwrap();
+    // 1. Passing VIEW that collapses an unbounded counter `step`, including multiple initial
+    //    states sharing the same view key.
+    let pass = dir.path().join("ViewPass.tla");
+    std::fs::write(
+        &pass,
+        "---- MODULE ViewPass ----\n\
+         EXTENDS Naturals\n\
+         VARIABLES x, step\n\
+         Init == x = 0 /\\ step \\in {0, 1}\n\
+         Next == x' = (x + 1) % 3 /\\ step' = step + 1\n\
+         View == x\n\
+         Inv == x < 3\n\
+         ====\n",
+    )
+    .unwrap();
+    std::fs::write(
         pass.with_extension("cfg"),
         "INIT Init\nNEXT Next\nVIEW View\nINVARIANT Inv\n",
     )
