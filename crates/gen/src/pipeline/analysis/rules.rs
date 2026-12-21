@@ -113,7 +113,7 @@ enum Reads {
     Length,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum SetUse {
     Value,
     Membership,
@@ -527,11 +527,11 @@ impl<'p> Rules<'p> {
     }
 
     /// `xs` evaluated left to right
-    fn each(&mut self, xs: &'p [Expr], cx: Cx<'p>) -> R<Flow<'p, Vec<Val>>> {
+    fn each_as(&mut self, xs: &'p [Expr], cx: Cx<'p>, usage: SetUse) -> R<Flow<'p, Vec<Val>>> {
         let mut f = self.kit.pass(cx).map(|()| Vec::new());
         for x in xs {
             f = f.bind(|vs, c| {
-                Ok(self.eval(x, c)?.map(|v| {
+                Ok(self.eval_as(x, c, usage)?.map(|v| {
                     let mut vs = vs.clone();
                     vs.push(v);
                     vs
@@ -539,6 +539,10 @@ impl<'p> Rules<'p> {
             })?;
         }
         Ok(f)
+    }
+
+    fn each(&mut self, xs: &'p [Expr], cx: Cx<'p>) -> R<Flow<'p, Vec<Val>>> {
+        self.each_as(xs, cx, SetUse::Value)
     }
 
     fn pair(&mut self, a: &'p Expr, b: &'p Expr, cx: Cx<'p>) -> R<Flow<'p, (Val, Val)>> {
@@ -570,12 +574,12 @@ impl<'p> Rules<'p> {
             Application::Kept(v) => return self.materialized(e, self.kit.startup(v, cx)),
             Application::Selected(selection) => return self.selected(e, selection, cx, Self::eval),
             Application::LazyOperator(OperatorCall::Global(id, args)) => {
-                return self.call(e, id, args, cx);
+                return self.call_as(e, id, args, cx, usage);
             }
             Application::LazyOperator(OperatorCall::Local(slot, args)) => {
-                return self.call_local(e, slot, args, cx);
+                return self.call_local_as(e, slot, args, cx, usage);
             }
-            Application::EagerOperands(b, args) => return self.builtin(e, b, args, cx),
+            Application::EagerOperands(b, args) => return self.builtin_as(e, b, args, cx, usage),
             Application::Value => {}
             Application::EagerFunction(..)
             | Application::Walk
@@ -595,7 +599,7 @@ impl<'p> Rules<'p> {
             },
             ExprKind::EvalError(_) => Ok(self.kit.eval_error(e, cx)),
             ExprKind::Unsupported(why) => gap(e, why.to_string()),
-            ExprKind::Local(s) => self.local(e, *s, cx),
+            ExprKind::Local(s) => self.local_as(e, *s, cx, usage),
             ExprKind::Label(x) => self.eval_as(x, cx, usage),
             ExprKind::Var(v) => {
                 match self.reads {
@@ -671,15 +675,17 @@ impl<'p> Rules<'p> {
             ExprKind::If(c, a, b) => {
                 let f = self.truth(c, cx)?;
                 f.bind(|t, c| match t.holds() {
-                    true => self.eval(a, c),
-                    false => self.eval(b, c),
+                    true => self.eval_as(a, c, usage),
+                    false => self.eval_as(b, c, usage),
                 })
             }
             ExprKind::Case(arms, other) => self.case_value(e, arms, other.as_deref(), cx),
             ExprKind::Let(g, body) => {
                 let caller = cx.env.clone();
                 let env = let_frame(g, &caller);
-                Ok(self.eval(body, cx.with_env(env))?.rescope(&caller))
+                Ok(self
+                    .eval_as(body, cx.with_env(env), usage)?
+                    .rescope(&caller))
             }
             ExprKind::Quant(forall, binds, body) => {
                 self.without_target(|this| this.quant_value(e, *forall, binds, body, cx))
@@ -708,7 +714,10 @@ impl<'p> Rules<'p> {
                         SetUse::Membership => self.eval_as(b, c, SetUse::Membership)?,
                         SetUse::Value => self.enumerating(|this| this.eval(b, c))?,
                     };
-                    range.bind(|t, c| self.kit.func_set(e, &s, &t, c))
+                    range.bind(|t, c| match usage {
+                        SetUse::Membership => self.kit.lazy_func_set(e, &s, &t, c),
+                        SetUse::Value => self.kit.func_set(e, &s, &t, c),
+                    })
                 })
             }
             ExprKind::Record(fields) => {
@@ -716,8 +725,11 @@ impl<'p> Rules<'p> {
                 f.bind(|fs, c| self.kit.record(e, fs, c))
             }
             ExprKind::RecordSet(fields) => {
-                let f = self.without_target(|this| this.fields(fields, cx))?;
-                f.bind(|fs, c| self.kit.record_set(e, fs, c))
+                let f = self.without_target(|this| this.fields_as(fields, cx, usage))?;
+                f.bind(|fs, c| match usage {
+                    SetUse::Membership => self.kit.lazy_record_set(e, fs, c),
+                    SetUse::Value => self.kit.record_set(e, fs, c),
+                })
             }
             ExprKind::Except(f, ups) => {
                 let mut flow = self.eval(f, cx)?;
@@ -736,8 +748,11 @@ impl<'p> Rules<'p> {
                 f.bind(|vs, c| self.kit.tuple(e, vs, c))
             }
             ExprKind::Product(xs) => {
-                let f = self.without_target(|this| this.each(xs, cx))?;
-                f.bind(|vs, c| self.kit.product(e, vs, c))
+                let f = self.without_target(|this| this.each_as(xs, cx, usage))?;
+                f.bind(|vs, c| match usage {
+                    SetUse::Membership => self.kit.lazy_product(e, vs, c),
+                    SetUse::Value => self.kit.product(e, vs, c),
+                })
             }
             ExprKind::Unchanged(x) => self.same_value(e, x, cx),
             ExprKind::SquareAct(a, v) => {
@@ -798,17 +813,18 @@ impl<'p> Rules<'p> {
         })
     }
 
-    fn fields(
+    fn fields_as(
         &mut self,
         fields: &'p [(warpspec_sema::hir::Name, Expr)],
         cx: Cx<'p>,
+        usage: SetUse,
     ) -> R<Flow<'p, Vec<(&'p str, Val)>>> {
         let program = self.program;
         let mut f = self.kit.pass(cx).map(|()| Vec::new());
         for (n, x) in fields {
             let name = program.names.text(*n);
             f = f.bind(|fs, c| {
-                Ok(self.eval(x, c)?.map(|v| {
+                Ok(self.eval_as(x, c, usage)?.map(|v| {
                     let mut fs = fs.clone();
                     fs.push((name, v));
                     fs
@@ -818,9 +834,23 @@ impl<'p> Rules<'p> {
         Ok(f)
     }
 
+    fn fields(
+        &mut self,
+        fields: &'p [(warpspec_sema::hir::Name, Expr)],
+        cx: Cx<'p>,
+    ) -> R<Flow<'p, Vec<(&'p str, Val)>>> {
+        self.fields_as(fields, cx, SetUse::Value)
+    }
+
     // ---- locals and calls ----
 
-    fn local(&mut self, at: &'p Expr, s: LocalSlot, cx: Cx<'p>) -> R<Flow<'p, Val>> {
+    fn local_as(
+        &mut self,
+        at: &'p Expr,
+        s: LocalSlot,
+        cx: Cx<'p>,
+        usage: SetUse,
+    ) -> R<Flow<'p, Val>> {
         let Some((b, frame)) = cx.env.lookup(s) else {
             return gap(at, "a local outside its frame");
         };
@@ -828,31 +858,32 @@ impl<'p> Rules<'p> {
             Binding::Val(v) => self.materialized(at, self.kit.bound(&v, cx)),
             Binding::Deferred { e, env } => {
                 let caller = cx.env.clone();
-                Ok(self.eval(e, cx.with_env(env))?.rescope(&caller))
+                Ok(self.eval_as(e, cx.with_env(env), usage)?.rescope(&caller))
             }
-            Binding::Def { group, idx } => self.def_value(at, group, idx, frame, cx),
+            Binding::Def { group, idx } => self.def_value_as(at, group, idx, frame, cx, usage),
             Binding::Op(c) => {
                 let c = self.applied(at, c, 0)?;
-                self.apply_value(at, c, Vec::new(), cx)
+                self.apply_value_as(at, c, Vec::new(), cx, usage)
             }
         }
     }
 
     /// A zero-argument LET definition's value, kept in its frame where it reads one state
-    fn def_value(
+    fn def_value_as(
         &mut self,
         at: &'p Expr,
         group: &'p LetGroup,
         idx: usize,
         frame: Env<'p>,
         cx: Cx<'p>,
+        usage: SetUse,
     ) -> R<Flow<'p, Val>> {
         let d = &group.defs[idx];
         if !d.params.is_empty() {
             return gap(at, "a LET operator used as a value");
         }
         let caller = cx.env.clone();
-        if d.memo && cx.fixed() && self.control == Control::Value {
+        if usage == SetUse::Value && d.memo && cx.fixed() && self.control == Control::Value {
             if let Some(m) = frame.memo(idx) {
                 return Ok(Flow::replay(&m, &cx));
             }
@@ -865,16 +896,23 @@ impl<'p> Rules<'p> {
             return Ok(Flow::replay(&m, &cx));
         }
         self.enter(at)?;
-        let f = self.eval(&d.body, cx.with_env(frame))?;
+        let f = self.eval_as(&d.body, cx.with_env(frame), usage)?;
         self.leave();
         Ok(f.rescope(&caller))
     }
 
     /// `id(args)` for a global operator
-    fn call(&mut self, at: &'p Expr, id: OpId, args: &'p [Expr], cx: Cx<'p>) -> R<Flow<'p, Val>> {
+    fn call_as(
+        &mut self,
+        at: &'p Expr,
+        id: OpId,
+        args: &'p [Expr],
+        cx: Cx<'p>,
+        usage: SetUse,
+    ) -> R<Flow<'p, Val>> {
         let op = &self.program.ops[id];
         let binds = self.bind_args(at, &op.params, args, &cx)?;
-        self.apply_value(at, Closure::Global(id), binds, cx)
+        self.apply_value_as(at, Closure::Global(id), binds, cx, usage)
     }
 
     /// A function's key is a value even when the selected body is an action
@@ -961,12 +999,13 @@ impl<'p> Rules<'p> {
         })
     }
 
-    fn call_local(
+    fn call_local_as(
         &mut self,
         at: &'p Expr,
         s: LocalSlot,
         args: &'p [Expr],
         cx: Cx<'p>,
+        usage: SetUse,
     ) -> R<Flow<'p, Val>> {
         let Some((b, frame)) = cx.env.lookup(s) else {
             return gap(at, "a local operator outside its frame");
@@ -975,17 +1014,17 @@ impl<'p> Rules<'p> {
             Binding::Op(c) => {
                 let c = self.applied(at, c, args.len())?;
                 let binds = self.bind_args(at, &self.params_of(&c), args, &cx)?;
-                self.apply_value(at, c, binds, cx)
+                self.apply_value_as(at, c, binds, cx, usage)
             }
             Binding::Def { group, idx } => {
                 if args.is_empty() {
-                    return self.def_value(at, group, idx, frame, cx);
+                    return self.def_value_as(at, group, idx, frame, cx, usage);
                 }
                 let binds = self.bind_args(at, &group.defs[idx].params, args, &cx)?;
-                self.apply_value(at, Closure::Def { group, idx, frame }, binds, cx)
+                self.apply_value_as(at, Closure::Def { group, idx, frame }, binds, cx, usage)
             }
             Binding::Val(_) | Binding::Deferred { .. } => match args.is_empty() {
-                true => self.local(at, s, cx),
+                true => self.local_as(at, s, cx, usage),
                 false => gap(at, "a value applied as an operator"),
             },
         }
@@ -1080,17 +1119,18 @@ impl<'p> Rules<'p> {
         }
     }
 
-    fn apply_value(
+    fn apply_value_as(
         &mut self,
         at: &'p Expr,
         c: Closure<'p>,
         args: Vec<Binding<'p>>,
         cx: Cx<'p>,
+        usage: SetUse,
     ) -> R<Flow<'p, Val>> {
         let (body, env) = self.body_of(at, c, args)?;
         self.enter(at)?;
         let caller = cx.env.clone();
-        let f = self.eval(body, cx.with_env(env))?;
+        let f = self.eval_as(body, cx.with_env(env), usage)?;
         self.leave();
         Ok(f.rescope(&caller))
     }
@@ -1422,12 +1462,13 @@ impl<'p> Rules<'p> {
 
     // ---- built-in operators ----
 
-    fn builtin(
+    fn builtin_as(
         &mut self,
         at: &'p Expr,
         b: BuiltinId,
         args: &'p [Expr],
         cx: Cx<'p>,
+        usage: SetUse,
     ) -> R<Flow<'p, Val>> {
         let prim = match b {
             BuiltinId::Plus => Prim::Arith(IntOp::Add),
@@ -1516,13 +1557,24 @@ impl<'p> Rules<'p> {
         };
         let vals = if matches!((&prim, self.reads), (Prim::Len, Reads::Constraint)) {
             self.reading(Reads::Length, |this| this.each(args, cx))?
+        } else if usage == SetUse::Membership
+            && matches!(prim, Prim::Unary(SetUnary::Subset) | Prim::SeqOf)
+        {
+            self.each_as(args, cx, SetUse::Membership)?
         } else {
             self.each(args, cx)?
         };
-        vals.bind(|vs, c| self.prim(at, &prim, &vs, c))
+        vals.bind(|vs, c| self.prim(at, &prim, &vs, c, usage))
     }
 
-    fn prim(&self, at: &'p Expr, p: &Prim, vs: &[Val], cx: Cx<'p>) -> R<Flow<'p, Val>> {
+    fn prim(
+        &self,
+        at: &'p Expr,
+        p: &Prim,
+        vs: &[Val],
+        cx: Cx<'p>,
+        usage: SetUse,
+    ) -> R<Flow<'p, Val>> {
         let k = &self.kit;
         let arity = |n: usize| -> R<()> {
             match vs.len() == n {
@@ -1565,6 +1617,10 @@ impl<'p> Rules<'p> {
             Prim::Subseteq => {
                 arity(2)?;
                 k.subseteq(at, &vs[0], &vs[1], cx)
+            }
+            Prim::Unary(SetUnary::Subset) if usage == SetUse::Membership => {
+                arity(1)?;
+                k.lazy_subset(at, &vs[0], cx)
             }
             Prim::Unary(op) => {
                 arity(1)?;
@@ -1688,7 +1744,7 @@ impl<'p> Rules<'p> {
         for x in xs {
             kept = kept.bind(|ks: Vec<Val>, c| {
                 let arg = vec![Binding::Val(Val::Canon(x.clone()))];
-                let r = self.apply_value(at, test.clone(), arg, c)?;
+                let r = self.apply_value_as(at, test.clone(), arg, c, SetUse::Value)?;
                 let t = r.bind(|v, c| Ok(self.kit.as_bool(at, &v, c)))?;
                 Ok(t.map(|t| {
                     let mut ks = ks.clone();

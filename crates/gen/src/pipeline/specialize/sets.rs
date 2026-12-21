@@ -458,6 +458,13 @@ impl<'a> Spec<'a> {
 
     fn set_val(&mut self, e: &'a Expr, env: &Env<'a>, st: &St) -> R<SetVal<'a>> {
         let id = Some(e.id());
+        if let ExprKind::Call(..) = &e.kind
+            && let Application::LazyOperator(OperatorCall::Global(op, args)) =
+                self.applications.get(e.id(), Entry::Value)?
+        {
+            let (body, inner) = self.call_frame(&Callable::Global(*op), args, env)?;
+            return self.unfold(|s| s.set_val(body, &inner, st));
+        }
         match &e.kind {
             ExprKind::Builtin(BuiltinId::Nat, args) if args.is_empty() => Ok(SetVal::Nat),
             ExprKind::Builtin(BuiltinId::IntSet, args) if args.is_empty() => Ok(SetVal::Int),
@@ -755,8 +762,32 @@ impl<'a> Spec<'a> {
                 })
             }
             SetVal::Subset(base) => {
-                let SetVal::Value(b) = &**base else {
-                    return unsupported("membership in the subsets of a set TLC keeps lazily");
+                let b = match &**base {
+                    SetVal::Value(b) => b.clone(),
+                    SetVal::Interval(CoreVal::Static(lo), CoreVal::Static(hi)) => {
+                        let (Node::Int(a), Node::Int(b)) = (lo.node(), hi.node()) else {
+                            return unsupported(
+                                "membership in the subsets of a non-integer interval",
+                            );
+                        };
+                        let n = (i64::from(b) - i64::from(a) + 1).max(0) as usize;
+                        if n > MAX_UNROLL {
+                            return too_large("an interval", Some(n), id);
+                        }
+                        let elems: Vec<CanonValue> = (a..=b).map(|i| self.tree.int(i)).collect();
+                        CoreVal::Static(self.op(self.tree.set(elems), FaultCause::EvalError, id)?)
+                    }
+                    SetVal::Nat
+                    | SetVal::Int
+                    | SetVal::Interval(..)
+                    | SetVal::Listed(_)
+                    | SetVal::Subset(_)
+                    | SetVal::FuncSet(..)
+                    | SetVal::RecordSet(_)
+                    | SetVal::Product(_)
+                    | SetVal::Filter { .. } => {
+                        return unsupported("membership in the subsets of a set TLC keeps lazily");
+                    }
                 };
                 match (&x, sorts::of(&x)) {
                     (CoreVal::Static(c), _) if members(c).is_none() => self.fail(
@@ -764,20 +795,42 @@ impl<'a> Spec<'a> {
                         format!("Attempted to check if the value {c} is in a powerset"),
                         id,
                     ),
-                    (_, Sort::Set(_)) | (CoreVal::Static(_), _) => self.subseteq(x, b.clone(), id),
+                    (_, Sort::Set(_)) | (CoreVal::Static(_), _) => self.subseteq(x, b, id),
                     (CoreVal::Dynamic(..), _) => {
                         unsupported("membership in a powerset of a value that may be no set")
                     }
                 }
             }
             SetVal::FuncSet(d, r) => {
-                let SetVal::Value(dom) = &**d else {
-                    return unsupported("a function set over a domain TLC keeps lazily");
+                let dom_c = match &**d {
+                    SetVal::Value(CoreVal::Static(c)) => c.clone(),
+                    SetVal::Value(CoreVal::Dynamic(..)) => {
+                        return unsupported("a function set over a domain known only at run time");
+                    }
+                    SetVal::Interval(CoreVal::Static(lo), CoreVal::Static(hi)) => {
+                        let (Node::Int(a), Node::Int(b)) = (lo.node(), hi.node()) else {
+                            return unsupported("a function set over a non-integer interval");
+                        };
+                        let n = (i64::from(b) - i64::from(a) + 1).max(0) as usize;
+                        if n > MAX_UNROLL {
+                            return too_large("an interval", Some(n), id);
+                        }
+                        let elems: Vec<CanonValue> = (a..=b).map(|i| self.tree.int(i)).collect();
+                        self.op(self.tree.set(elems), FaultCause::EvalError, id)?
+                    }
+                    SetVal::Nat
+                    | SetVal::Int
+                    | SetVal::Interval(..)
+                    | SetVal::Listed(_)
+                    | SetVal::Subset(_)
+                    | SetVal::FuncSet(..)
+                    | SetVal::RecordSet(_)
+                    | SetVal::Product(_)
+                    | SetVal::Filter { .. } => {
+                        return unsupported("a function set over a domain TLC keeps lazily");
+                    }
                 };
-                let CoreVal::Static(dom_c) = dom else {
-                    return unsupported("a function set over a domain known only at run time");
-                };
-                let Some(keys) = members(dom_c) else {
+                let Some(keys) = members(&dom_c) else {
                     return self.fail(
                         FaultCause::EvalError,
                         format!("the domain {dom_c} of a function set is no set"),
@@ -788,7 +841,7 @@ impl<'a> Spec<'a> {
                     return Ok(self.bool(false));
                 }
                 let have = self.domain(x.clone(), id)?;
-                let dom_ok = self.eq(have, dom.clone(), id)?;
+                let dom_ok = self.eq(have, CoreVal::Static(dom_c), id)?;
                 self.short(true, dom_ok, |s| {
                     let mut acc = s.bool(true);
                     for k in keys {

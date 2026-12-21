@@ -11,7 +11,7 @@
 
 use std::rc::Rc;
 
-use warpspec_value::canon::{CanonValue, Node};
+use warpspec_value::canon::{CanonValue, Name, Node};
 
 /// TLC's least integer
 pub(crate) const INT_MIN: i64 = i32::MIN as i64;
@@ -111,7 +111,8 @@ impl Iv {
     }
 }
 
-/// An infinite set TLC holds unconverted, which the analysis only tests membership in
+/// A set TLC holds unconverted (infinite or lazy compound), which the analysis tests
+/// membership in without materializing all members
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Lazy {
     /// `Nat`
@@ -120,8 +121,16 @@ pub(crate) enum Lazy {
     Int,
     /// `STRING`
     Strings,
-    /// `Seq(S)` of a finite canonical set `S`
-    SeqOf(CanonValue),
+    /// `Seq(S)`
+    SeqOf(Box<Val>),
+    /// `SUBSET S` tested by membership
+    Subset(Box<Val>),
+    /// `[D -> R]` tested by membership (finite domain `dom`, range `rng`)
+    FuncSet { dom: CanonValue, rng: Box<Val> },
+    /// `[a : S, b : T, ...]` tested by membership
+    RecordSet(Vec<(Name, Val)>),
+    /// `S \X T \X ...` tested by membership
+    Product(Vec<Val>),
 }
 
 /// What one evaluation yields on one path

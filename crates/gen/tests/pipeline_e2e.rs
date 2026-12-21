@@ -667,6 +667,30 @@ fn pure_startup_interval_definition_compiles_on_cpu_and_gpu() {
          Init == x \\in Reqs\n\
          Next == \\E r \\in Reqs : x' = r\n\
          Inv == x \\in Reqs\n\
+fn large_compound_set_membership_does_not_materialize() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("LargeTypeOK.tla");
+    std::fs::write(
+        &spec,
+        "---- MODULE LargeTypeOK ----\n\
+         EXTENDS Naturals, Sequences\n\
+         VARIABLES f, r, s, p\n\
+         Entry == [a: 0..99, b: 0..99]\n\
+         Init ==\n\
+           /\\ f = [i \\in 1..4 |-> [a |-> i, b |-> 0]]\n\
+           /\\ r = [a |-> 0, b |-> 1]\n\
+           /\\ s = {1, 2}\n\
+           /\\ p = <<1, 2>>\n\
+         Next ==\n\
+           /\\ f' = [f EXCEPT ![1].b = (@ + 1) % 3]\n\
+           /\\ r' = [r EXCEPT !.a = (@ + 1) % 3]\n\
+           /\\ s' = s\n\
+           /\\ p' = p\n\
+         TypeOK ==\n\
+           /\\ f \\in [1..4 -> Entry]\n\
+           /\\ r \\in Entry\n\
+           /\\ s \\in SUBSET (1..16)\n\
+           /\\ p \\in (1..100) \\X (1..100)\n\
          ====\n",
     )
     .unwrap();
@@ -674,6 +698,7 @@ fn pure_startup_interval_definition_compiles_on_cpu_and_gpu() {
         spec.with_extension("cfg"),
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
         "CONSTANT N = 3\nINIT Init\nNEXT Next\nINVARIANT Inv\n",
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
     )
     .unwrap();
 
