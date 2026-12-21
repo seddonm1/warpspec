@@ -651,11 +651,12 @@ fn pure_startup_interval_definition_compiles_on_cpu_and_gpu() {
         "---- MODULE NamedInterval ----\n\
          EXTENDS Naturals\n\
          CONSTANT N\n\
-         VARIABLE x\n\
+         VARIABLES x, cfg\n\
          Reqs == 1..N\n\
-         Init == x \\in Reqs\n\
-         Next == \\E r \\in Reqs : x' = r\n\
-         Inv == x \\in Reqs\n\
+         Initial == [i \\in 1..N |-> [id |-> i - 1, address |-> i]]\n\
+         Init == x \\in Reqs /\\ cfg = Initial\n\
+         Next == \\E r \\in Reqs : x' = cfg[r].address /\\ cfg' = cfg\n\
+         Inv == x \\in Reqs /\\ cfg[x].id = x - 1\n\
          ====\n",
     )
     .unwrap();
